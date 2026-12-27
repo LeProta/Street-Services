@@ -15,7 +15,7 @@ The mod doesn't need any other mod. Everything on screen goes through the game's
 ## Features
 
 ### Encounters
-- 23 districts in three tiers (street/motel, nightlife/downtown, VIP), open from `21:00` to `05:00`. Rain thins the street out and a thunderstorm empties it. Three districts currently have no usable spot, see [Known limitations](#known-limitations).
+- 23 districts in three tiers (street/motel, nightlife/downtown, VIP), open from `21:00` to `05:00`. Rain thins the street out and a thunderstorm empties it. A few districts currently have no usable spot.
 - In VIP districts, women only get into a sports or luxury car.
 - Spawns use the game's scenario points (`GET_SCENARIO_POINTS_IN_AREA`), on sidewalks only. The mod checks the ground, the road, the view, nearby objects, parking spaces, shops and parked cars before using one.
 - On a dry night the first woman in a district always shows up if there is a good spot in range. The next ones are random, based on the district and `frequency_scale` (`0` turns spawns off).
@@ -202,10 +202,10 @@ Main modules in `src/`:
 ## Known limitations
 
 - Only one build of the game works, since the RVAs and fingerprints are specific to it.
+- Voice lines and animations both need their files, in the `street_services\` folder next to the DLL.
 - Without the voice pack, the women are silent.
 - Without the clips in `street_services\animations\`, the game's normal seated pose is used.
 - The voice pack and the clips are only in the release zip, not in the source.
-- 3 of the 23 built-in districts have no usable spot: Port Gellhorn, The Thirsty Wolf and Salton. Nobody spawns there unless you add a custom zone over valid spots.
 
 ## Documentation
 
