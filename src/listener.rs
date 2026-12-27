@@ -37,7 +37,9 @@ pub fn camera_axes(rot: Vec3) -> (Vec3, Vec3) {
 /// game's scripts copy one into the other. Not probed yet: an angle beyond a full turn in radians can
 /// only be degrees (`seen_degrees` remembers it), else radians, the unit measured in game.
 fn gameplay_rot_units(rot: Vec3, known: Option<CamRotUnits>, seen_degrees: &mut bool) -> CamRotUnits {
-    *seen_degrees |= [rot.x, rot.y, rot.z].iter().any(|a| a.abs() > std::f32::consts::TAU + 0.01);
+    *seen_degrees |= [rot.x, rot.y, rot.z]
+        .iter()
+        .any(|a| a.is_finite() && a.abs() > std::f32::consts::TAU + 0.01);
     known.unwrap_or(if *seen_degrees { CamRotUnits::Degrees } else { CamRotUnits::Radians })
 }
 

@@ -216,6 +216,12 @@ pub struct Ambush {
     runners: Vec<(Entity, Entity, f32)>,
     /// How long they have had nothing to do but wait for the player to get out.
     idle_secs: f32,
+    /// Accomplice who took the wheel and drove off alone (`thief_drives` keeps her doors unlocked).
+    solo_driver: Entity,
+    /// Retry timer for re-issuing `task_leave_any_vehicle` if the same-frame re-seat dropped it.
+    her_leave_retry: f32,
+    /// Accomplices handed back by the ambush so `ModState` tracks their pain/death cries in `released`.
+    dropped_accomplices: Vec<Entity>,
 }
 
 /// Odds of an ambush for one parked encounter, and of her taking his cash.
@@ -268,6 +274,9 @@ impl Ambush {
             near_secs: 0.0,
             runners: Vec::new(),
             idle_secs: 0.0,
+            solo_driver: Entity::NONE,
+            her_leave_retry: 0.0,
+            dropped_accomplices: Vec::new(),
         }
     }
 
@@ -348,9 +357,17 @@ impl Ambush {
         self.accomplice || self.her().is_some()
     }
 
-    /// The thief is at its wheel, even after the game took him back.
+    /// The thief (or solo accomplice) is at its wheel, even after the game took them back.
     pub fn thief_drives(&self, rt: &NativeRuntime, veh: Entity) -> bool {
-        self.car == veh && self.thief.is_valid() && rt.get_ped_in_vehicle_seat(veh, -1) == self.thief
+        let driver = rt.get_ped_in_vehicle_seat(veh, -1);
+        self.car == veh
+            && ((self.thief.is_valid() && driver == self.thief)
+                || (self.solo_driver.is_valid() && driver == self.solo_driver))
+    }
+
+    /// Accomplices released by the ambush since the last drain (so their pain/death cries keep working).
+    pub fn drain_dropped_accomplices(&mut self) -> Vec<Entity> {
+        std::mem::take(&mut self.dropped_accomplices)
     }
 
     /// The client, still in the car, is with the man who has come.
@@ -365,7 +382,8 @@ impl Ambush {
 
     /// An accomplice stays aboard while the car is being stolen: no order to get out.
     fn keeps_her_seat(&self, rt: &NativeRuntime, her: Entity) -> bool {
-        self.is_active() && !self.beats && !self.theft_is_off() && self.client == her && rt.is_ped_in_any_vehicle(her)
+        let in_car = rt.is_ped_in_any_vehicle(her) || rt.get_ped_in_vehicle_seat(self.car, 0) == her;
+        self.is_active() && !self.beats && !self.theft_is_off() && self.client == her && in_car
     }
 
     fn theft_is_off(&self) -> bool {
@@ -378,9 +396,10 @@ impl Ambush {
         (self.her, self.she_fights) = (her, false);
         (self.she_rides, self.she_runs) = (self.keeps_her_seat(rt, her), false);
         (self.she_won, self.quiet_secs, self.she_slides) = (None, 0.0, None);
+        self.her_leave_retry = 0.0;
         self.muggers.push(her);
         rt.set_blocking_non_temp_events(her, true);
-        if !self.she_rides && rt.is_ped_in_any_vehicle(her) {
+        if !self.she_rides && (rt.is_ped_in_any_vehicle(her) || rt.get_ped_in_vehicle_seat(self.car, 0) == her) {
             rt.task_leave_any_vehicle(her, 0);
         }
         log_line(format_args!("ambush: she is with them (keeps her seat={})", self.she_rides));
@@ -472,7 +491,7 @@ impl Ambush {
         let in_service = phase == EncounterPhase::InService;
         if in_service && matches!(self.stage, Stage::Active { .. }) {
             self.accomplice = false;
-            self.stop(rt, rt.get_entity_coords(player_ped));
+            self.finish(rt, rt.get_entity_coords(player_ped));
         }
         match self.stage {
             Stage::Idle => {}
@@ -491,6 +510,10 @@ impl Ambush {
                 }
             }
             Stage::Creating { cancelled } => {
+                // Latch cancellation as soon as he drives off or leaves parked phases so a later
+                // parking spot cannot spawn muggers back at the old location.
+                let cancelled = cancelled || !Self::attacks(false, phase) || (veh.is_valid() && veh != self.car);
+                self.stage = Stage::Creating { cancelled };
                 if let Some(out) = self.spawner.poll_plain(rt) {
                     self.created(rt, player_ped, out, Self::attacks(cancelled, phase));
                 }
@@ -512,18 +535,24 @@ impl Ambush {
                     }
                     stays
                 });
-                if her.is_valid() && runner == her && had_her && !self.muggers.contains(&her) {
-                    self.runs_from(rt, her, self.car);
+                if her.is_valid() && had_her && !self.muggers.contains(&her) {
+                    if runner == her {
+                        self.runs_from(rt, her, self.car);
+                    }
+                    self.dropped_accomplices.push(her);
                 }
                 // The thief dead or gone, nobody takes the car any more.
                 let lost = self.theft != Theft::DrivesOff || self.she_rides && rt.is_entity_dead(self.thief);
                 if self.thief.is_valid() && !self.muggers.contains(&self.thief) && self.theft != Theft::No && lost {
                     self.theft = Theft::GivenUp;
                 }
-                // She does not go on without them, except to take the car; still in it, she runs too.
-                let takes_it = self.muggers.contains(&her) && (self.she_slides.is_some() || self.she_rides && self.theft_is_off());
+                // She does not go on without them, except to take the car or finish stepping out of it.
+                let takes_it = self.muggers.contains(&her)
+                    && (self.she_slides.is_some()
+                        || self.she_rides && self.theft_is_off()
+                        || self.she_runs && rt.is_ped_in_any_vehicle(her));
                 if !takes_it && self.muggers.iter().all(|&ped| ped == her) {
-                    self.stop(rt, player_pos);
+                    self.finish(rt, player_pos);
                     return self.accomplice;
                 }
                 self.drive_on(rt, player_ped, secs, dt);
@@ -531,7 +560,7 @@ impl Ambush {
                 self.idle_secs = if waits { self.idle_secs + dt } else { 0.0 };
                 if self.idle_secs >= IDLE_SECS {
                     log_line(format_args!("ambush: he stays in the car, they leave"));
-                    self.stop(rt, player_pos);
+                    self.finish(rt, player_pos);
                     return self.accomplice;
                 }
                 self.stage = Stage::Active { secs: secs + dt };
@@ -545,6 +574,8 @@ impl Ambush {
 
     /// The weapon comes out, the thief goes on, she starts to hit once she is out.
     fn drive_on(&mut self, rt: &NativeRuntime, player_ped: Entity, secs: f32, dt: f32) {
+        let was_riding = self.she_rides;
+        let was_sliding = self.she_slides.is_some();
         let first = self.muggers[0];
         if first != self.her && self.weapon.is_some_and(|w| rt.draw_weapon(first, w)) {
             self.weapon = None;
@@ -567,12 +598,14 @@ impl Ambush {
         }
         if self.muggers.contains(&self.her) && !rt.is_ped_in_any_vehicle(self.her) {
             self.she_rides = false;
+            self.her_leave_retry = 0.0;
             // The car is theirs: she has nothing left to do here.
             if self.theft == Theft::DrivesOff || self.she_runs || !self.she_fights && self.takes_the_wheel() {
                 log_line(format_args!("ambush: she runs off"));
                 self.muggers.retain(|&ped| ped != self.her);
                 call_off(rt, self.her, true, rt.get_entity_coords(player_ped));
                 self.runs_from(rt, self.her, self.car);
+                self.dropped_accomplices.push(self.her);
                 self.her = Entity::NONE;
             } else if !self.she_fights {
                 self.she_fights = true;
@@ -580,6 +613,13 @@ impl Ambush {
                 rt.take_side_of(self.her, first);
                 rt.task_combat_ped(self.her, player_ped);
                 log_line(format_args!("ambush: she hits him too"));
+            }
+        } else if !was_riding && !was_sliding && self.muggers.contains(&self.her) && !self.she_rides && self.she_slides.is_none() {
+            // Re-issue exit if the same-frame cabin-scene re-seat swallowed `task_leave_any_vehicle`.
+            self.her_leave_retry += dt;
+            if self.her_leave_retry >= 0.35 {
+                self.her_leave_retry = -0.65;
+                rt.task_leave_any_vehicle(self.her, 0);
             }
         }
     }
@@ -590,9 +630,11 @@ impl Ambush {
         let driver = rt.get_ped_in_vehicle_seat(car, -1);
         if driver == her {
             log_line(format_args!("ambush: she drives off alone"));
+            self.solo_driver = her;
             rt.task_drive_away(her, car);
             self.muggers.retain(|&ped| ped != her);
             call_off(rt, her, false, rt.get_entity_coords(player_ped));
+            self.dropped_accomplices.push(her);
             (self.her, self.she_slides) = (Entity::NONE, None);
             return;
         }
@@ -608,6 +650,7 @@ impl Ambush {
         self.she_slides = None;
         if rt.is_ped_in_any_vehicle(her) {
             log_line(format_args!("ambush: the wheel is not for her, she leaves on foot"));
+            self.her_leave_retry = -0.65;
             rt.task_leave_any_vehicle(her, 0);
         }
     }
@@ -622,7 +665,18 @@ impl Ambush {
             self.give_up(rt, player_ped, "the player is out, he fights");
             return;
         }
-        if coming && (!rt.does_entity_exist(car) || !rt.is_vehicle_driveable(car)) {
+        let active_car = coming || matches!(self.theft, Theft::DrivesOff | Theft::SlidesOver(_));
+        if active_car && (!rt.does_entity_exist(car) || !rt.is_vehicle_driveable(car)) {
+            if matches!(self.theft, Theft::DrivesOff | Theft::SlidesOver(_))
+                && self.her.is_valid()
+                && self.muggers.contains(&self.her)
+                && rt.is_ped_in_any_vehicle(self.her)
+            {
+                self.she_rides = false;
+                self.she_runs = true;
+                self.her_leave_retry = -0.65;
+                rt.task_leave_any_vehicle(self.her, 0);
+            }
             self.give_up(rt, player_ped, "the car is gone");
             return;
         }
@@ -912,23 +966,39 @@ impl Ambush {
         self.spawner.begin_plain(rt, self.models.0, spot, heading)
     }
 
-    /// Hands the muggers back to the game. Called every frame while the mod is suspended, so a ped
-    /// still in creation is collected there too.
+    /// Internal completion when the ambush ends during live gameplay (keeps `runners` tracked by `tick_runners`).
+    fn finish(&mut self, rt: &NativeRuntime, player_pos: Vec3) {
+        self.stop_inner(rt, player_pos, false);
+    }
+
+    /// Hands the muggers back to the game on teardown/suspend, also releasing any tracked `runners` immediately.
     pub fn stop(&mut self, rt: &NativeRuntime, player_pos: Vec3) {
+        self.stop_inner(rt, player_pos, true);
+    }
+
+    fn stop_inner(&mut self, rt: &NativeRuntime, player_pos: Vec3, drain_runners: bool) {
         self.spawner.sweep_abandoned(rt);
         self.second = None;
-        // Suspended: nobody follows them any more.
-        if !self.is_active() {
+        if drain_runners {
             for (ped, ..) in self.runners.drain(..) {
-                rt.set_blocking_non_temp_events(ped, false);
+                if rt.does_entity_exist(ped) {
+                    rt.set_blocking_non_temp_events(ped, false);
+                }
             }
         }
         let runner = self.runner(rt);
+        let player = rt.player_ped_id();
+        let player_dead = player.is_valid() && rt.is_entity_dead(player);
+        let had_her = self.her.is_valid() && self.muggers.contains(&self.her);
         for ped in std::mem::take(&mut self.muggers) {
-            call_off(rt, ped, ped == runner, player_pos);
-            if ped == runner {
+            let flees = ped == runner && !player_dead;
+            call_off(rt, ped, flees, player_pos);
+            if !drain_runners && flees {
                 self.runs_from(rt, ped, self.car);
             }
+        }
+        if had_her {
+            self.dropped_accomplices.push(self.her);
         }
         self.her = Entity::NONE;
         match self.stage {

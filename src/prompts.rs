@@ -78,13 +78,16 @@ impl PromptGroup {
 }
 
 /// Car actions on the buttons of a menu (`data/control/common.rpf`): blocked while any choice is up, so that a
-/// press only makes it (only those of the Quit button when it is alone on the way), and in service too: the button of the choice may still be down (no door half opened). A: handbrake; B or X, by pad layout: duck, headlights; X: camera; Y: exit, enter.
+/// press only makes it (only those of the Quit button when it is alone on the way), and in service too: the button of the choice may still be down (no door half opened). A: handbrake; B or X, by pad layout: duck, headlights; X: camera; Y: exit, enter; plus world context prompts (e.g. gas station service) so menu Accept wins.
 const HANDBRAKE: u32 = 0x65D2_4C98;
 const DUCK: u32 = 0x5B36_90F2;
 const HEADLIGHTS: u32 = 0xDE54_E22B;
 const NEXT_CAMERA: u32 = 0x7F8D_09B8;
 const VEH_EXIT: u32 = 0xFEFA_B9B4;
 const ENTER: u32 = 0xCEFD_9220;
+const INTERACTION_MENU: u32 = 0xCC51_0E59;
+const CONTEXT: u32 = 0xB73B_CA77;
+const CONTEXT_SECONDARY: u32 = 0xF19B_E385;
 /// During the act every other car and on-foot action too (`joaat` of the `INPUT_*` names, a door was still half
 /// opened from the act, key not logged): drive, steer, fire, aim, weapon, radio, roof, seat shuffle, special,
 /// look behind, cinematic camera, wheels, interaction, context and reload. Looking around stays free.
@@ -95,7 +98,7 @@ const IN_SERVICE: [u32; 44] = [
     0xCAE9_B017, 0xD3D7_6761, 0x22E0_F7E7, 0x9785_CE13, 0xF7FA_2DDC, 0x0A94_C4FF, 0x4915_AC0A, // look behind, cinematic, radio
     0x889A_626F, 0x0C97_BAC7, 0x3E7C_F9A4, 0xC708_3798, 0x4939_19DB, 0xA211_7C9A, 0x55AC_04E5, // weapon, roof, shuffle, special, drive look
     0x07CE_1E61, 0x0283_C582, 0xF84F_A74F, 0x080B_8809, 0xC708_43F0, 0x8601_EC91, 0x972F_8D1E, // on-foot fire, aim, weapons, character wheel
-    0xCC51_0E59, 0xCEE1_2B50, 0xB73B_CA77, 0xF19B_E385, 0x7384_6677, 0xE30C_D707, // interaction, ability, context, detonate, reload
+    INTERACTION_MENU, 0xCEE1_2B50, CONTEXT, CONTEXT_SECONDARY, 0x7384_6677, 0xE30C_D707, // interaction, ability, context, detonate, reload
 ];
 
 impl PromptGroup {
@@ -104,7 +107,7 @@ impl PromptGroup {
             Self::Hidden | Self::WaitingNearby => &[],
             Self::QuitOnly => &[DUCK, HEADLIGHTS],
             Self::InService => &IN_SERVICE,
-            _ => &[HANDBRAKE, DUCK, HEADLIGHTS, NEXT_CAMERA, VEH_EXIT, ENTER],
+            _ => &[HANDBRAKE, DUCK, HEADLIGHTS, NEXT_CAMERA, VEH_EXIT, ENTER, INTERACTION_MENU, CONTEXT, CONTEXT_SECONDARY],
         }
     }
 }
@@ -250,6 +253,8 @@ struct SyncSignature {
 const MAX_SLOTS: usize = 4;
 /// A prompt the game refused is asked for again after this long, a few times.
 const RETRY: Duration = Duration::from_secs(1);
+/// Interval between handle-validity health checks on live prompts.
+const HEALTH_CHECK_INTERVAL: Duration = Duration::from_millis(250);
 const MAX_RETRIES: u8 = 5;
 
 pub struct PromptController {
@@ -263,11 +268,15 @@ pub struct PromptController {
     /// - `InService`: `[3]=quit`
     handles: [i32; MAX_SLOTS],
     slot_enabled: [bool; MAX_SLOTS],
+    slot_actions: [u32; MAX_SLOTS],
     active_action_hashes: Vec<u32>,
+    enabled_action_hashes: Vec<u32>,
     logged_init: bool,
     supported: bool,
-    /// When the game last refused one of them.
+    /// When the game last refused or dropped one of them.
     refused: Option<Instant>,
+    /// Last time live handles were validated via `UI_PROMPT_IS_VALID` / `IS_ENABLED`.
+    last_health_check: Option<Instant>,
     retries: u8,
 }
 
@@ -278,10 +287,13 @@ impl PromptController {
             last_sig: None,
             handles: [0; MAX_SLOTS],
             slot_enabled: [false; MAX_SLOTS],
+            slot_actions: [0; MAX_SLOTS],
             active_action_hashes: Vec::with_capacity(MAX_SLOTS),
+            enabled_action_hashes: Vec::with_capacity(MAX_SLOTS),
             logged_init: false,
             supported: true,
             refused: None,
+            last_health_check: None,
             retries: 0,
         }
     }
@@ -289,6 +301,11 @@ impl PromptController {
     /// Control action hashes currently bound to visible native prompts (never pass to `DISABLE_CONTROL_ACTION`).
     pub fn active_actions(&self) -> &[u32] {
         &self.active_action_hashes
+    }
+
+    /// Control action hashes currently bound to enabled native prompts (safe to claim exclusively in menus).
+    pub fn enabled_actions(&self) -> &[u32] {
+        &self.enabled_action_hashes
     }
 
     fn has_required_natives(rt: &NativeRuntime) -> bool {
@@ -306,15 +323,15 @@ impl PromptController {
         spec: PromptSpec,
         literal_label: &str,
         prio: i32,
-    ) -> i32 {
+    ) -> (i32, i32, bool) {
         if spec.action_hash == 0 {
-            return 0;
+            return (0, 0, false);
         }
         let handle = rt.call_i32(native_id::UI_PROMPT_REGISTER_BEGIN, &[]);
         if handle == 0 {
-            return 0;
+            return (0, 0, false);
         }
-        let _ = rt.call_i32(
+        let ctrl_ok = rt.call_i32(
             native_id::UI_PROMPT_SET_CONTROL_ACTION,
             &[handle as u32 as u64, spec.action_hash as u64],
         );
@@ -343,13 +360,13 @@ impl PromptController {
         rt.call_void(native_id::UI_PROMPT_REGISTER_END, &[handle as u32 as u64]);
         // Override the GXT2 hash with our exact UTF-8 label (e.g. "Express ($80)"); if the
         // prologue-guarded literal setter is unavailable, the native `IB_*` hash stays cleanly.
-        let _ = rt.prompt_set_literal_text(handle, literal_label);
+        let text_ok = rt.prompt_set_literal_text(handle, literal_label);
         rt.call_void(
             native_id::UI_PROMPT_SET_ENABLED,
             &[handle as u32 as u64, u64::from(spec.enabled)],
         );
         rt.call_void(native_id::UI_PROMPT_SET_VISIBLE, &[handle as u32 as u64, 1]);
-        handle
+        (handle, ctrl_ok, text_ok)
     }
 
     fn delete_all(&mut self, rt: &NativeRuntime) {
@@ -364,7 +381,9 @@ impl PromptController {
             }
         }
         self.slot_enabled = [false; MAX_SLOTS];
+        self.slot_actions = [0; MAX_SLOTS];
         self.active_action_hashes.clear();
+        self.enabled_action_hashes.clear();
     }
 
     /// Synchronizes the native bottom-right prompt stack whenever the group, actions, language,
@@ -406,26 +425,97 @@ impl PromptController {
         };
         if self.last_sig.as_ref() != Some(&sig) {
             self.retries = MAX_RETRIES;
+            self.last_health_check = None;
         } else if self.retries > 0 && self.refused.is_some_and(|t| t.elapsed() >= RETRY) {
             self.retries -= 1;
         } else {
-            return;
+            // Periodically re-assert or recover if the game silently invalidated or disabled a live prompt handle.
+            let check_due = self
+                .last_health_check
+                .is_none_or(|t| t.elapsed() >= HEALTH_CHECK_INTERVAL);
+            let check_valid = rt.has_native(native_id::UI_PROMPT_IS_VALID);
+            let check_enabled = rt.has_native(native_id::UI_PROMPT_IS_ENABLED);
+            let mut dropped = false;
+            if check_due && group != PromptGroup::Hidden && (check_valid || check_enabled) {
+                let mut re_enabled = false;
+                for i in 0..MAX_SLOTS {
+                    let h = self.handles[i];
+                    if h == 0 {
+                        continue;
+                    }
+                    if check_valid && !rt.call_bool(native_id::UI_PROMPT_IS_VALID, &[h as u32 as u64]) {
+                        dropped = true;
+                        break;
+                    }
+                    if self.slot_enabled[i]
+                        && check_enabled
+                        && !rt.call_bool(native_id::UI_PROMPT_IS_ENABLED, &[h as u32 as u64])
+                    {
+                        re_enabled = true;
+                        log_once(
+                            0x501A_0020 ^ (i as u64),
+                            format_args!("ui_prompts: slot {i} disabled by game (group={group:?}), re-enabling"),
+                        );
+                        rt.call_void(native_id::UI_PROMPT_SET_ENABLED, &[h as u32 as u64, 1]);
+                        rt.call_void(native_id::UI_PROMPT_SET_VISIBLE, &[h as u32 as u64, 1]);
+                    }
+                }
+                if !dropped && !re_enabled {
+                    self.last_health_check = Some(Instant::now());
+                }
+            }
+            if dropped {
+                let can_retry_now = self.refused.is_none_or(|t| t.elapsed() >= RETRY);
+                if self.retries > 0 && can_retry_now {
+                    self.retries -= 1;
+                    self.last_health_check = None;
+                    log_line(format_args!(
+                        "ui_prompts: handle dropped by game (group={group:?} handles={:?}), re-registering",
+                        self.handles
+                    ));
+                } else {
+                    // Clear dead handles and mark refused so spare keyboard keys activate and backoff applies.
+                    self.delete_all(rt);
+                    if self.refused.is_none() {
+                        self.refused = Some(Instant::now());
+                    }
+                    return;
+                }
+            } else {
+                return;
+            }
         }
         self.refused = None;
+        self.last_health_check = None;
 
         self.delete_all(rt);
         self.active_group = group;
         self.last_sig = Some(sig);
 
+        // Priority enum in game_scarlett_master.exe (`0x61A0AC0`, 5 entries):
+        // 0 = -1, 1 = 0 (Low), 2 = 1000 (Normal), 3 = 2000 (High), 4 = 3000 (VeryHigh/Max).
+        // Ambient hail stays Normal (2) so world prompts win before an encounter; active
+        // encounter menus use Max (4) so Accept/Decline beat competing world prompts (e.g. gas pump).
+        let prio = if group == PromptGroup::WaitingNearby { 2 } else { 4 };
+        let mut set_ctrl = [0i32; MAX_SLOTS];
+        let mut set_text = [false; MAX_SLOTS];
         let mut push_slot = |idx: usize, spec: PromptSpec, text: &str| {
-            let h = Self::register_prompt(rt, spec, text, 2);
+            let (h, ctrl_ok, text_ok) = Self::register_prompt(rt, spec, text, prio);
             self.handles[idx] = h;
+            set_ctrl[idx] = ctrl_ok;
+            set_text[idx] = text_ok;
             self.slot_enabled[idx] = h != 0 && spec.enabled;
+            self.slot_actions[idx] = if h != 0 { spec.action_hash } else { 0 };
             if h == 0 && spec.action_hash != 0 {
                 self.refused = Some(Instant::now());
             }
-            if h != 0 && spec.action_hash != 0 && !self.active_action_hashes.contains(&spec.action_hash) {
-                self.active_action_hashes.push(spec.action_hash);
+            if h != 0 && spec.action_hash != 0 {
+                if !self.active_action_hashes.contains(&spec.action_hash) {
+                    self.active_action_hashes.push(spec.action_hash);
+                }
+                if spec.enabled && !self.enabled_action_hashes.contains(&spec.action_hash) {
+                    self.enabled_action_hashes.push(spec.action_hash);
+                }
             }
         };
 
@@ -519,8 +609,16 @@ impl PromptController {
         }
 
         if group != PromptGroup::Hidden {
+            let valid: [Option<bool>; MAX_SLOTS] = self.handles.map(|h| {
+                (h != 0 && rt.has_native(native_id::UI_PROMPT_IS_VALID))
+                    .then(|| rt.call_bool(native_id::UI_PROMPT_IS_VALID, &[h as u32 as u64]))
+            });
+            let enabled_q: [Option<bool>; MAX_SLOTS] = self.handles.map(|h| {
+                (h != 0 && rt.has_native(native_id::UI_PROMPT_IS_ENABLED))
+                    .then(|| rt.call_bool(native_id::UI_PROMPT_IS_ENABLED, &[h as u32 as u64]))
+            });
             log_line(format_args!(
-                "ui_prompts: group={group:?} handles={:?} enabled={:?} mask={affordable_mask:#05b}",
+                "ui_prompts: group={group:?} handles={:?} enabled={:?} set_ctrl={set_ctrl:?} set_text={set_text:?} valid={valid:?} enabled_q={enabled_q:?} mask={affordable_mask:#05b}",
                 self.handles, self.slot_enabled
             ));
         }
@@ -582,6 +680,7 @@ impl PromptController {
             self.active_group = PromptGroup::Hidden;
             self.last_sig = None;
             self.active_action_hashes.clear();
+            self.enabled_action_hashes.clear();
             return;
         }
         self.delete_all(rt);

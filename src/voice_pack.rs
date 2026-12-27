@@ -183,24 +183,22 @@ fn context_of(stem: &str) -> String {
 /// A line never counts for longer than this.
 pub const MAX_LINE_SECS: f32 = 60.0;
 
-/// Reads a WAV file's chunk headers at pack load time to compute its duration in seconds.
-/// Falls back to `2.2 s` if the file is not standard PCM16 WAVE.
-fn read_wav_duration_secs(path: &Path) -> f32 {
+fn read_wav_duration_secs_with_len(path: &Path, known_len: u64) -> f32 {
     use std::io::{Read, Seek, SeekFrom};
     const FALLBACK: f32 = 2.2;
     const MAX_CHUNKS: usize = 64;
     let Ok(mut f) = std::fs::File::open(path) else {
         return FALLBACK;
     };
-    let mut head = [0u8; 4096];
+    let mut head = [0u8; 256];
     let Ok(n) = f.read(&mut head) else {
         return FALLBACK;
     };
     if n < 12 || &head[0..4] != b"RIFF" || &head[8..12] != b"WAVE" {
         return FALLBACK;
     }
-    let file_len = f.metadata().map_or(0, |m| m.len());
-    // Id, size and the first 12 bytes of the chunk at `pos`; read apart past the first 4 KB.
+    let file_len = if known_len > 0 { known_len } else { f.metadata().map_or(0, |m| m.len()) };
+    // Id, size and the first 12 bytes of the chunk at `pos`; read apart past the initial header buffer.
     let mut chunk = |pos: u64| -> Option<([u8; 20], usize)> {
         let mut c = [0u8; 20];
         if let Some(b) = head[..n].get(pos as usize..).and_then(|b| b.first_chunk()) {
@@ -275,7 +273,8 @@ fn load_single_bank(bank_dir: &Path) -> Option<VoiceBank> {
         let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
             continue;
         };
-        let duration_secs = read_wav_duration_secs(&path);
+        let file_len = file.metadata().map_or(0, |m| m.len());
+        let duration_secs = read_wav_duration_secs_with_len(&path, file_len);
         let stem_lc = stem.to_ascii_lowercase();
         let ctx = context_of(&stem_lc);
         lines.entry(ctx).or_default().push(WavEntry {
@@ -519,35 +518,66 @@ impl VoicePack {
         variant: usize,
     ) -> Option<(String, WavEntry)> {
         let idx = self.locked_bank(ped)?;
-        let bank = &self.banks.get(idx)?.1;
-        let unfit = |e: &WavEntry| {
-            moment.starts_with("Ambush")
-                && NOT_AT_A_MUGGING.iter().any(|(f, s)| bank.folder.eq_ignore_ascii_case(f) && e.stem.eq_ignore_ascii_case(s))
-        };
-        let lines: HashMap<&str, Vec<WavEntry>> = contexts
-            .iter()
-            .filter_map(|&c| Some((c, bank.lines.get(c)?.iter().filter(|e| !unfit(e)).cloned().collect::<Vec<_>>())))
-            .filter(|(_, takes)| !takes.is_empty())
-            .collect();
-        let present: Vec<String> =
-            contexts.iter().filter(|c| lines.contains_key(**c)).map(|c| c.to_string()).collect();
+        let prev_stem = self.spoken.as_ref().filter(|s| s.ped == ped).map(|s| s.stem);
+        // Collect only indices/references to candidate takes (clone only the single winning `WavEntry`).
+        let mut present: Vec<(&str, usize, Option<u32>)> = Vec::new();
+        {
+            let bank = &self.banks.get(idx)?.1;
+            let is_ambush = moment.starts_with("Ambush");
+            let unfit = |e: &WavEntry| {
+                is_ambush
+                    && NOT_AT_A_MUGGING
+                        .iter()
+                        .any(|(f, s)| bank.folder.eq_ignore_ascii_case(f) && e.stem.eq_ignore_ascii_case(s))
+            };
+            for &c in contexts {
+                let Some(all) = bank.lines.get(c) else { continue };
+                let mut count = 0usize;
+                let mut only_stem = None;
+                for e in all {
+                    if !unfit(e) {
+                        count += 1;
+                        if count == 1 {
+                            only_stem = Some(joaat(&e.stem));
+                        }
+                    }
+                }
+                if count > 0 {
+                    present.push((c, count, if count == 1 { only_stem } else { None }));
+                }
+            }
+        }
         if present.is_empty() {
             return None;
         }
         let ctx_key = format!("@{moment}");
-        let mut ctx = present[self.next_index(idx, &ctx_key, present.len(), variant)].clone();
+        let mut choice = self.next_index(idx, &ctx_key, present.len(), variant);
         // Avoid repeating the exact same file back-to-back across moments that share a single-file context
         // (e.g. `generic_hows_it_going` shared by `StreetNearby` and `ApproachingCar`).
         if present.len() > 1
-            && let Some(prev) = self.spoken.as_ref().filter(|s| s.ped == ped).map(|s| s.stem)
-            && lines[ctx.as_str()].len() == 1
-            && joaat(&lines[ctx.as_str()][0].stem) == prev
+            && let Some(prev) = prev_stem
+            && present[choice].1 == 1
+            && present[choice].2 == Some(prev)
         {
-            ctx = present[self.next_index(idx, &ctx_key, present.len(), variant)].clone();
+            choice = self.next_index(idx, &ctx_key, present.len(), variant);
         }
-        let takes = &lines[ctx.as_str()];
-        let entry = takes[self.next_index(idx, &ctx, takes.len(), variant)].clone();
-        Some((ctx, entry))
+        let (ctx_str, count, _) = present[choice];
+        let take_idx = self.next_index(idx, ctx_str, count, variant);
+        let bank = &self.banks.get(idx)?.1;
+        let is_ambush = moment.starts_with("Ambush");
+        let entry = bank
+            .lines
+            .get(ctx_str)?
+            .iter()
+            .filter(|e| {
+                !(is_ambush
+                    && NOT_AT_A_MUGGING
+                        .iter()
+                        .any(|(f, s)| bank.folder.eq_ignore_ascii_case(f) && e.stem.eq_ignore_ascii_case(s)))
+            })
+            .nth(take_idx)?
+            .clone();
+        Some((ctx_str.to_string(), entry))
     }
 
     fn queue_entry(&mut self, entry: &WavEntry, mix: Mix) -> Option<f32> {
@@ -556,6 +586,11 @@ impl VoicePack {
             self.live = Some(live);
             entry.duration_secs
         })
+    }
+
+    /// `true` once the audio worker has submitted the first playable chunk of the current line.
+    pub fn has_started(&self) -> bool {
+        self.live.as_ref().is_some_and(|l| l.has_started())
     }
 
     /// Every tick while the game runs: the current line goes on (`mix`: how its speaker is heard now).
@@ -620,27 +655,35 @@ impl VoicePack {
         blacklist: &[String],
         variant: usize,
     ) -> Option<(String, WavEntry)> {
-        let bank = if is_lucia { &self.lucia_bank } else { &self.jason_bank }.as_ref()?;
-        let allowed: Vec<(String, Vec<WavEntry>)> = contexts
-            .iter()
-            .filter_map(|&ctx| {
-                let files: Vec<WavEntry> = bank
-                    .lines
-                    .get(ctx)?
+        let mut allowed: Vec<(&str, usize)> = Vec::new();
+        {
+            let bank = if is_lucia { &self.lucia_bank } else { &self.jason_bank }.as_ref()?;
+            for &ctx in contexts {
+                let Some(files) = bank.lines.get(ctx) else { continue };
+                let count = files
                     .iter()
                     .filter(|e| matches_voice_filter(ctx, Some(&e.stem), whitelist, blacklist))
-                    .cloned()
-                    .collect();
-                (!files.is_empty()).then(|| (ctx.to_string(), files))
-            })
-            .collect();
+                    .count();
+                if count > 0 {
+                    allowed.push((ctx, count));
+                }
+            }
+        }
         if allowed.is_empty() {
             return None;
         }
         let owner = if is_lucia { LUCIA_CURSOR } else { JASON_CURSOR };
-        let (ctx, files) = &allowed[self.next_index(owner, &format!("@{moment}"), allowed.len(), variant)];
-        let file = self.next_index(owner, ctx, files.len(), variant);
-        Some((ctx.clone(), files[file].clone()))
+        let (ctx, count) = allowed[self.next_index(owner, &format!("@{moment}"), allowed.len(), variant)];
+        let file = self.next_index(owner, ctx, count, variant);
+        let bank = if is_lucia { &self.lucia_bank } else { &self.jason_bank }.as_ref()?;
+        let entry = bank
+            .lines
+            .get(ctx)?
+            .iter()
+            .filter(|e| matches_voice_filter(ctx, Some(&e.stem), whitelist, blacklist))
+            .nth(file)?
+            .clone();
+        Some((ctx.to_string(), entry))
     }
 
     /// Queues the protagonist's next line of `moment`, returning its context and duration (s).

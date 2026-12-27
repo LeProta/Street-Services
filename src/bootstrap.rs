@@ -17,6 +17,7 @@
 //! - Detours ONLY `PLAYER_PED_ID` (`+0x0450_4480`, verified 7-byte prologue) for once-per-frame
 //!   script-thread execution.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
@@ -32,7 +33,7 @@ use windows_sys::Win32::System::LibraryLoader::{
     DisableThreadLibraryCalls, GetModuleFileNameW, GetModuleHandleW, GetProcAddress,
 };
 use windows_sys::Win32::System::Memory::{
-    MEM_COMMIT, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE, PAGE_EXECUTE_READ,
+    MEM_COMMIT, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ,
     PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY,
     PAGE_READWRITE, PAGE_WRITECOPY, VirtualAlloc, VirtualProtect, VirtualQuery,
 };
@@ -136,14 +137,18 @@ static SAVED_ENTRY_HI: AtomicU64 = AtomicU64::new(0);
 static ENTRY_INSTALLED: AtomicBool = AtomicBool::new(false);
 static BOOTSTRAPPED: AtomicBool = AtomicBool::new(false);
 static SELF_MODULE: AtomicUsize = AtomicUsize::new(0);
+static DLL_NOTIFICATION_COOKIE: AtomicUsize = AtomicUsize::new(0);
 
 /// Computes Jenkins one-at-a-time (JOAAT) lowercase 32-bit hash used across RAGE.
-pub fn joaat(s: &str) -> u32 {
+pub const fn joaat(s: &str) -> u32 {
+    let bytes = s.as_bytes();
     let mut h: u32 = 0;
-    for b in s.bytes() {
-        h = h.wrapping_add(b.to_ascii_lowercase() as u32);
+    let mut i = 0;
+    while i < bytes.len() {
+        h = h.wrapping_add(bytes[i].to_ascii_lowercase() as u32);
         h = h.wrapping_add(h << 10);
         h ^= h >> 6;
+        i += 1;
     }
     h = h.wrapping_add(h << 3);
     h ^= h >> 11;
@@ -215,8 +220,9 @@ pub fn is_readable(addr: usize, len: usize) -> bool {
 }
 
 pub fn is_committed_exec(addr: usize, len: usize) -> bool {
-    const EXEC_MASK: u32 =
-        PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+    // Callers also read bytes from this range, so exclude execute-only `PAGE_EXECUTE`.
+    const EXEC_READ_MASK: u32 =
+        PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
     if len == 0 {
         return true;
     }
@@ -226,23 +232,33 @@ pub fn is_committed_exec(addr: usize, len: usize) -> bool {
     if addr < MIN_USER_ADDR || end > MAX_USER_ADDR {
         return false;
     }
-    let mut mbi = std::mem::MaybeUninit::<MEMORY_BASIC_INFORMATION>::zeroed();
-    let got = unsafe {
-        VirtualQuery(
-            addr as *const c_void,
-            mbi.as_mut_ptr(),
-            std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
-        )
-    };
-    if got == 0 {
-        return false;
+    let mut cur = addr;
+    while cur < end {
+        let mut mbi = std::mem::MaybeUninit::<MEMORY_BASIC_INFORMATION>::zeroed();
+        let got = unsafe {
+            VirtualQuery(
+                cur as *const c_void,
+                mbi.as_mut_ptr(),
+                std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        };
+        if got == 0 {
+            return false;
+        }
+        let mbi = unsafe { mbi.assume_init() };
+        if mbi.State != MEM_COMMIT
+            || (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0
+            || (mbi.Protect & EXEC_READ_MASK) == 0
+        {
+            return false;
+        }
+        let region_end = (mbi.BaseAddress as usize).saturating_add(mbi.RegionSize);
+        if region_end <= cur {
+            return false;
+        }
+        cur = region_end;
     }
-    let mbi = unsafe { mbi.assume_init() };
-    let region_end = (mbi.BaseAddress as usize).saturating_add(mbi.RegionSize);
-    mbi.State == MEM_COMMIT
-        && (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) == 0
-        && (mbi.Protect & EXEC_MASK) != 0
-        && region_end >= end
+    true
 }
 
 #[inline]
@@ -250,6 +266,19 @@ pub fn read_mem<T: Copy>(addr: usize) -> Option<T> {
     let mut out = std::mem::MaybeUninit::<T>::uninit();
     // SAFETY: `out` is filled whole, from memory the caller says holds a `T`.
     unsafe { copy_mem(addr, out.as_mut_ptr().cast(), size_of::<T>()).then(|| out.assume_init()) }
+}
+
+/// Copies a contiguous slice of `T` from `addr` in one `ReadProcessMemory` call.
+#[inline]
+pub fn read_mem_slice<T: Copy>(addr: usize, out: &mut [T]) -> bool {
+    let Some(bytes) = out.len().checked_mul(size_of::<T>()) else {
+        return false;
+    };
+    if bytes == 0 {
+        return true;
+    }
+    // SAFETY: `out` is writable for `bytes` bytes and `T: Copy` has no drop invariants.
+    unsafe { copy_mem(addr, out.as_mut_ptr().cast(), bytes) }
 }
 
 pub fn check_prologue(addr: usize, expected: &[u8]) -> bool {
@@ -423,7 +452,7 @@ struct LoadedDll {
 /// Windows calls it for every module it maps, before any of its code runs.
 unsafe extern "system" fn on_dll_notification(reason: u32, dll: *const LoadedDll, _context: *mut c_void) {
     const LOADED: u32 = 1;
-    if reason == LOADED && !ENTRY_INSTALLED.load(Ordering::Acquire) {
+    if reason == LOADED && !dll.is_null() && !ENTRY_INSTALLED.load(Ordering::Acquire) {
         let base = unsafe { (*dll).base };
         if let Some(saved_entry) = unsafe { detect_title_image(base) } {
             unsafe { arm_title(base, saved_entry) };
@@ -445,7 +474,24 @@ fn watch_for_title() -> bool {
     };
     let register: Register = unsafe { std::mem::transmute(register) };
     let mut cookie = std::ptr::null_mut();
-    unsafe { register(0, on_dll_notification, std::ptr::null_mut(), &mut cookie) == 0 }
+    if unsafe { register(0, on_dll_notification, std::ptr::null_mut(), &mut cookie) } == 0 {
+        DLL_NOTIFICATION_COOKIE.store(cookie as usize, Ordering::Release);
+        return true;
+    }
+    false
+}
+
+fn unregister_title_watch() {
+    let cookie = DLL_NOTIFICATION_COOKIE.swap(0, Ordering::AcqRel);
+    if cookie == 0 {
+        return;
+    }
+    type Unregister = unsafe extern "system" fn(*mut c_void) -> i32;
+    let ntdll = unsafe { GetModuleHandleW(windows_sys::core::w!("ntdll.dll")) };
+    if let Some(unreg) = unsafe { GetProcAddress(ntdll, c"LdrUnregisterDllNotification".as_ptr().cast()) } {
+        let unreg: Unregister = unsafe { std::mem::transmute(unreg) };
+        let _ = unsafe { unreg(cookie as *mut c_void) };
+    }
 }
 
 /// Arms the entry trampoline once. `false`: the entry could not be written.
@@ -494,6 +540,7 @@ unsafe extern "system" fn title_entry_trampoline(param: *mut c_void) -> u32 {
     }
 
     if !BOOTSTRAPPED.swap(true, Ordering::AcqRel) {
+        unregister_title_watch();
         crate::street_services_init(base);
     }
 
@@ -513,13 +560,14 @@ unsafe extern "system" fn title_entry_trampoline(param: *mut c_void) -> u32 {
     unsafe { next_fn(param) }
 }
 
+const DLL_PROCESS_DETACH: u32 = 0;
 const DLL_PROCESS_ATTACH: u32 = 1;
 
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn DllMain(
     hinst: HMODULE,
     reason: u32,
-    _reserved: *mut c_void,
+    reserved: *mut c_void,
 ) -> i32 {
     if reason == DLL_PROCESS_ATTACH {
         SELF_MODULE.store(hinst as usize, Ordering::Release);
@@ -535,6 +583,8 @@ pub unsafe extern "system" fn DllMain(
                 }
             }
         }
+    } else if reason == DLL_PROCESS_DETACH && reserved.is_null() {
+        unregister_title_watch();
     }
     1
 }
@@ -555,7 +605,11 @@ fn find_title() -> Option<(usize, [u8; 14])> {
         {
             return Some((base, saved_entry));
         }
-        at = base.saturating_add(info.RegionSize);
+        let next = base.saturating_add(info.RegionSize);
+        if next <= at {
+            break;
+        }
+        at = next;
     }
     None
 }
@@ -1012,6 +1066,7 @@ pub mod native_id {
     pub const UI_PROMPT_REGISTER_END: u64 = 0x5DD5_2746_0855_D969;
     pub const UI_PROMPT_DELETE: u64 = 0xB2EC_30A6_FF12_1772;
     pub const UI_PROMPT_IS_VALID: u64 = 0x22EA_7656_CB8B_9604;
+    pub const UI_PROMPT_IS_ENABLED: u64 = 0x4A74_80D7_F2FF_1220;
     pub const UI_PROMPT_SET_CONTROL_ACTION: u64 = 0x6B5F_7DA7_4ACA_D48B;
     pub const UI_PROMPT_SET_TEXT_HASH: u64 = 0x62CF_E87A_B90C_8339;
     pub const UI_PROMPT_SET_PRIORITY: u64 = 0x2F2E_9D76_35DB_0AD7;
@@ -1030,6 +1085,10 @@ pub mod native_id {
     pub const GET_GAMEPLAY_CAM_COORD: u64 = 0xF467_A691_A6AC_DFDF;
     /// `PAD::DISABLE_CONTROL_ACTION` (`+0x4BC94F0`, 3 cells: pad, action, disable related), verified-high.
     pub const DISABLE_CONTROL_ACTION: u64 = 0xF863_0943_0166_4992;
+    /// `PAD::ENABLE_CONTROL_ACTION` (`+0x4BC9A60`, 3 cells: pad, action, enable related), verified-high.
+    pub const ENABLE_CONTROL_ACTION: u64 = 0xA29B_3EAA_CAED_DFDA;
+    /// `PAD::SET_INPUT_EXCLUSIVE` (`+0x4BD72C0`, 2 cells: pad, action), corroborated.
+    pub const SET_INPUT_EXCLUSIVE: u64 = 0x11D6_124E_121B_891A;
     /// `ENTITY::IS_ENTITY_ON_FIRE` (`+0x3C0E2C0`, 2 cells), corroborated.
     pub const IS_ENTITY_ON_FIRE: u64 = 0x31DA_83C1_E428_3C8E;
     /// `ENTITY::IS_ENTITY_IN_WATER` (`+0x3C0E0A0`, 2 cells), corroborated.
@@ -1177,6 +1236,8 @@ pub struct NativeRuntime {
     base: usize,
     handlers: HandlerMap,
     orig_player_ped_id: usize,
+    fn_get_frame_count: usize,
+    fn_get_thread_id: usize,
     prompt_literal: Option<PromptLiteralFns>,
     awareness: Option<AwarenessFns>,
 }
@@ -1227,7 +1288,7 @@ fn scan_native_handlers(base: usize) -> HandlerMap {
     let Some((t0, t1)) = text_bounds else {
         return map;
     };
-    if !is_readable(base + exc_rva, exc_sz) || !is_committed_exec(base + t0, 16) {
+    if t1 <= t0 || !is_readable(base + exc_rva, exc_sz) || !is_readable(base + t0, t1 - t0) {
         return map;
     }
 
@@ -1305,16 +1366,33 @@ impl NativeRuntime {
     }
 
     #[inline]
+    fn call_i32_noargs(addr: usize) -> i32 {
+        if addr == 0 {
+            return 0;
+        }
+        let mut ret_buf = [0u64; 4];
+        let mut ctx = NativeContext {
+            args: std::ptr::null_mut(),
+            ret: ret_buf.as_mut_ptr(),
+            argc: 0,
+            retc: 4,
+        };
+        let f: NativeHandler = unsafe { std::mem::transmute(addr) };
+        unsafe { f(&mut ctx) };
+        ret_buf[0] as i32
+    }
+
+    #[inline]
     pub fn call_raw(&self, id: u64, args: &[u64]) -> Option<[u64; 4]> {
         let addr = if id == native_id::PLAYER_PED_ID && self.orig_player_ped_id != 0 {
             self.orig_player_ped_id
         } else {
             *self.handlers.get(&id)?
         };
-        let mut arg_buf = [0u64; 32];
-        let n = args.len().min(32);
+        let mut arg_buf = [0u64; 16];
+        let n = args.len().min(16);
         arg_buf[..n].copy_from_slice(&args[..n]);
-        let mut ret_buf = [0u64; 16];
+        let mut ret_buf = [0u64; 4];
         let mut ctx = NativeContext {
             args: arg_buf.as_mut_ptr(),
             ret: ret_buf.as_mut_ptr(),
@@ -1323,7 +1401,7 @@ impl NativeRuntime {
         };
         let f: NativeHandler = unsafe { std::mem::transmute(addr) };
         unsafe { f(&mut ctx) };
-        Some([ret_buf[0], ret_buf[1], ret_buf[2], ret_buf[3]])
+        Some(ret_buf)
     }
 
     #[inline]
@@ -1373,6 +1451,10 @@ impl NativeRuntime {
 
     pub fn player_ped_id(&self) -> Entity {
         self.call_entity(native_id::PLAYER_PED_ID, &[])
+    }
+
+    pub fn frame_count(&self) -> i64 {
+        self.call_i32(native_id::GET_FRAME_COUNT, &[]) as i64
     }
 
     pub fn frame_time(&self) -> f32 {
@@ -1698,7 +1780,7 @@ impl NativeRuntime {
     pub fn is_seat_entry_blocked(&self, ped: Entity, veh: Entity, seat: i32) -> bool {
         self.has_native(native_id::IS_ENTRY_POINT_FOR_SEAT_CLEAR)
             && ![0, 1].iter().any(|&side| {
-                self.call_bool(native_id::IS_ENTRY_POINT_FOR_SEAT_CLEAR, &[ped.a, ped.b, veh.a, veh.b, seat as u32 as u64, side, 1])
+                self.call_bool(native_id::IS_ENTRY_POINT_FOR_SEAT_CLEAR, &[ped.a, ped.b, veh.a, veh.b, seat as u32 as u64, 1, side])
             })
     }
 
@@ -2162,11 +2244,25 @@ impl NativeRuntime {
 
     /// What the ground is made of just under `pos`; `None`: unknown.
     pub fn ground_material(&self, pos: Vec3) -> Option<u32> {
+        self.ground_material_and_z(pos).0
+    }
+
+    /// What the ground is made of and its height just under `pos` in one native call.
+    pub fn ground_material_and_z(&self, pos: Vec3) -> (Option<u32>, Option<f32>) {
         let (mut z, mut material, mut other) = (0u64, 0u64, [0u64; 2]);
         let p = pos.to_cells();
         let ok = self.has_native(native_id::GROUND_MATERIAL)
-            && self.call_bool(native_id::GROUND_MATERIAL, &[p[0], p[1], 1, 0, (&raw mut z) as u64, (&raw mut material) as u64, (&raw mut other) as u64]);
-        (ok && material as u32 != 0).then_some(material as u32)
+            && self.call_bool(
+                native_id::GROUND_MATERIAL,
+                &[p[0], p[1], 1, 0, (&raw mut z) as u64, (&raw mut material) as u64, (&raw mut other) as u64],
+            );
+        if !ok {
+            return (None, None);
+        }
+        let mat = (material as u32 != 0).then_some(material as u32);
+        let zf = f32::from_bits(z as u32);
+        let gz = (zf.is_finite() && zf.abs() < 4000.0).then_some(zf);
+        (mat, gz)
     }
 
     /// `false` without the native.
@@ -2214,12 +2310,16 @@ impl NativeRuntime {
     }
 
     /// Bullets of anyone (last flags at 0): at 1 the game only reports the player's own (measured in game).
-    pub fn is_gunfire_near(&self, pos: Vec3, radius: f32) -> bool {
+    pub fn is_bullet_near(&self, pos: Vec3, radius: f32) -> bool {
         let p = pos.to_cells();
         let r = radius.to_bits() as u64;
         self.call_bool(native_id::IS_BULLET_IN_AREA, &[p[0], p[1], r, 0])
             || self.call_bool(native_id::HAS_BULLET_IMPACTED_IN_AREA, &[p[0], p[1], r, 0, 0])
-            || self.is_explosion_near(pos, radius)
+    }
+
+    /// Bullets or explosions of anyone within `radius`.
+    pub fn is_gunfire_near(&self, pos: Vec3, radius: f32) -> bool {
+        self.is_bullet_near(pos, radius) || self.is_explosion_near(pos, radius)
     }
 
     pub fn is_explosion_near(&self, pos: Vec3, radius: f32) -> bool {
@@ -2301,9 +2401,74 @@ impl NativeRuntime {
 
     /// Warm dome light under the roof, for this frame only. Day and night alike: no verified native tells
     /// a tunnel or a covered car park, where an hour test would switch it off (night shots: 5 = dim, 20 = bright, 80 = blown out).
+    /// Caches `roof_z` for the vehicle and tracks the last drawn frame so non-elected script threads can catch up
+    /// on skipped frames without double-drawing.
     pub fn draw_cabin_light(&self, veh: Entity) {
-        let Some((_, max)) = self.get_model_dimensions(self.get_entity_model_key(veh)) else { return };
-        let at = self.get_offset_from_entity_in_world_coords(veh, Vec3::new(0.0, 0.25, max.z - 0.12));
+        if !veh.is_valid() {
+            self.clear_cabin_light();
+            return;
+        }
+        let frame = self.frame_count();
+        // Fast path: vehicle roof height already cached — update and draw under a single lock.
+        let mut draw: Option<(Entity, f32)> = None;
+        let mut miss = false;
+        if let Ok(mut s) = CABIN_LIGHT.lock() {
+            if s.veh == veh && s.roof_z.is_finite() {
+                let z = s.roof_z;
+                draw = s.set_and_take_draw(veh, z, frame);
+            } else {
+                miss = true;
+            }
+        }
+        if miss {
+            let Some(roof_z) = self
+                .get_model_dimensions(self.get_entity_model_key(veh))
+                .map(|(_, max)| max.z - 0.12)
+            else {
+                return;
+            };
+            draw = CABIN_LIGHT
+                .lock()
+                .ok()
+                .and_then(|mut s| s.set_and_take_draw(veh, roof_z, frame));
+        }
+        if let Some((veh, z)) = draw {
+            CABIN_LIGHT_ACTIVE.store(true, Ordering::Release);
+            self.draw_cabin_light_at(veh, z);
+        }
+    }
+
+    /// Re-draws the cached cabin light for `frame` if not drawn yet (skipped elected-thread frame or transient pause tick).
+    pub fn draw_cabin_light_catchup(&self, frame: i64) {
+        let draw = CABIN_LIGHT
+            .lock()
+            .ok()
+            .and_then(|mut s| s.take_catchup_draw(frame));
+        if let Some((veh, z)) = draw {
+            self.draw_cabin_light_at(veh, z);
+        }
+    }
+
+    /// Stops any cached cabin light catch-up draws immediately and logs one summary line for the session.
+    pub fn clear_cabin_light(&self) {
+        if CABIN_LIGHT_ACTIVE.swap(false, Ordering::AcqRel)
+            && let Ok(mut s) = CABIN_LIGHT.lock()
+        {
+            if s.draws > 0 {
+                log_line(format_args!(
+                    "cabin_light: draws={} catchups={} gaps={} max_gap={} roof_z={:.2}",
+                    s.draws, s.catchups, s.gaps, s.max_gap, s.roof_z
+                ));
+            }
+            s.clear();
+        }
+    }
+
+    fn draw_cabin_light_at(&self, veh: Entity, roof_z: f32) {
+        if !veh.is_valid() || !self.does_entity_exist(veh) {
+            return;
+        }
+        let at = self.get_offset_from_entity_in_world_coords(veh, Vec3::new(0.0, 0.25, roof_z));
         if at.is_finite_valid() {
             let (p, range, intensity) = (at.to_cells(), 2.0f32, 12.0f32);
             self.call_void(
@@ -2445,6 +2610,20 @@ impl NativeRuntime {
     pub fn disable_control_action(&self, action_hash: u32) {
         if action_hash != 0 && self.has_native(native_id::DISABLE_CONTROL_ACTION) {
             self.call_void(native_id::DISABLE_CONTROL_ACTION, &[0, action_hash as u64, 1]);
+        }
+    }
+
+    /// Re-enables `action_hash` on pad 0 for this frame (no-op when the native is missing).
+    pub fn enable_control_action(&self, action_hash: u32) {
+        if action_hash != 0 && self.has_native(native_id::ENABLE_CONTROL_ACTION) {
+            self.call_void(native_id::ENABLE_CONTROL_ACTION, &[0, action_hash as u64, 1]);
+        }
+    }
+
+    /// Grants pad 0 exclusive ownership of `action_hash` for this frame (no-op when the native is missing).
+    pub fn set_input_exclusive(&self, action_hash: u32) {
+        if action_hash != 0 && self.has_native(native_id::SET_INPUT_EXCLUSIVE) {
+            self.call_void(native_id::SET_INPUT_EXCLUSIVE, &[0, action_hash as u64]);
         }
     }
 
@@ -2767,18 +2946,22 @@ pub fn unpack_world_pos(raw: [u32; 4]) -> Vec3 {
     Vec3::new(lx + sx * SECTOR_SIZE, ly + sy * SECTOR_SIZE, z)
 }
 
-fn scan_pool_near(
+thread_local! {
+    static POOL_SLOTS_SCRATCH: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+}
+
+fn scan_pool_near_inner(
     base: usize,
     pool_global_rva: usize,
     require_type: Option<u8>,
     origin: Vec3,
     radius: f32,
-    max_results: usize,
-    keep: &dyn Fn(u64) -> bool,
-) -> Vec<PoolEntitySnapshot> {
+    keep: Option<&dyn Fn(u64) -> bool>,
+    need_model: bool,
+) -> Vec<(PoolEntitySnapshot, u64)> {
     let mut out = Vec::new();
-    // No distance compares with NaN: the whole pool would be "near".
-    if origin.dist_sq(origin).is_nan() {
+    // Guard NaN/Inf/non-positive radii: comparing with NaN would treat every entity as "near".
+    if !origin.is_finite_valid() || !radius.is_finite() || radius <= 0.0 {
         return out;
     }
     let Some(pool_ptr_addr) = base.checked_add(pool_global_rva) else {
@@ -2790,7 +2973,8 @@ fn scan_pool_near(
     let Some(hdr) = read_mem::<PoolHeader>(pool_addr) else {
         return out;
     };
-    if (hdr.storage as usize) < MIN_USER_ADDR
+    if hdr.used == 0
+        || (hdr.storage as usize) < MIN_USER_ADDR
         || (hdr.slots as usize) < MIN_USER_ADDR
         || hdr.stride < 0x80
         || hdr.stride > 0x4000
@@ -2804,39 +2988,67 @@ fn scan_pool_near(
     let storage_addr = hdr.storage as usize;
     let stride = hdr.stride as usize;
     let cap = hdr.capacity as usize;
-    let mut slots = vec![0u32; cap];
-    // SAFETY: `slots` holds `cap` flags of 4 bytes.
-    if !unsafe { copy_mem(slots_addr, slots.as_mut_ptr().cast(), cap * 4) } {
-        return out;
-    }
+    let read_model = need_model || keep.is_some();
 
-    let r2 = radius * radius;
-    for i in (0..cap).filter(|&i| slots[i] & hdr.mask == hdr.mask) {
-        let ent = storage_addr.saturating_add(i * stride);
-        // Its first bytes, up to the position.
-        let Some(head) = read_mem::<[u8; ENT_POS_OFF + 16]>(ent) else { continue };
-        if require_type.is_some_and(|t| head[ENT_TYPE_OFF] != t) {
-            continue;
+    POOL_SLOTS_SCRATCH.with(|cell| {
+        let mut slots = cell.borrow_mut();
+        slots.resize(cap, 0);
+        // SAFETY: `slots` holds `cap` flags of 4 bytes.
+        if !unsafe { copy_mem(slots_addr, slots.as_mut_ptr().cast(), cap * 4) } {
+            return;
         }
-        let word = |at: usize| u32::from_le_bytes([head[at], head[at + 1], head[at + 2], head[at + 3]]);
-        let pos = unpack_world_pos([0, 4, 8, 12].map(|k| word(ENT_POS_OFF + k)));
-        if !pos.is_finite_valid() || pos.dist_sq(origin) > r2 {
-            continue;
+
+        let r2 = radius * radius;
+        for i in (0..cap).filter(|&i| slots[i] & hdr.mask == hdr.mask) {
+            let ent = storage_addr.saturating_add(i * stride);
+            // Its first bytes, up to the position.
+            let Some(head) = read_mem::<[u8; ENT_POS_OFF + 16]>(ent) else { continue };
+            if require_type.is_some_and(|t| head[ENT_TYPE_OFF] != t) {
+                continue;
+            }
+            let word = |at: usize| u32::from_le_bytes([head[at], head[at + 1], head[at + 2], head[at + 3]]);
+            let pos = unpack_world_pos([0, 4, 8, 12].map(|k| word(ENT_POS_OFF + k)));
+            if !pos.is_finite_valid() || pos.dist_sq(origin) > r2 {
+                continue;
+            }
+            let model_key = if read_model {
+                let mi = word(ENT_MODEL_INFO_OFF) as usize | (word(ENT_MODEL_INFO_OFF + 4) as usize) << 32;
+                mi.checked_add(MI_KEY64_OFF).and_then(read_mem::<u64>).unwrap_or(0)
+            } else {
+                0
+            };
+            // The predicate runs before the cap so a long list of non-matching entities (e.g. 16
+            // civilian cars) can never hide a matching one further down the pool.
+            if let Some(pred) = keep
+                && !pred(model_key)
+            {
+                continue;
+            }
+            let forward = Vec3::new(
+                f32::from_bits(word(ENT_FORWARD_OFF)),
+                f32::from_bits(word(ENT_FORWARD_OFF + 4)),
+                f32::from_bits(word(ENT_FORWARD_OFF + 8)),
+            );
+            out.push((PoolEntitySnapshot { pos, forward, addr: ent }, model_key));
         }
-        let mi = word(ENT_MODEL_INFO_OFF) as usize | (word(ENT_MODEL_INFO_OFF + 4) as usize) << 32;
-        let model_key = mi.checked_add(MI_KEY64_OFF).and_then(read_mem::<u64>).unwrap_or(0);
-        // The predicate runs before the cap so a long list of non-matching entities (e.g. 16
-        // civilian cars) can never hide a matching one further down the pool.
-        if !keep(model_key) {
-            continue;
-        }
-        let forward = Vec3::new(
-            f32::from_bits(word(ENT_FORWARD_OFF)),
-            f32::from_bits(word(ENT_FORWARD_OFF + 4)),
-            f32::from_bits(word(ENT_FORWARD_OFF + 8)),
-        );
-        out.push(PoolEntitySnapshot { pos, forward, addr: ent });
-    }
+    });
+    out
+}
+
+fn scan_pool_near(
+    base: usize,
+    pool_global_rva: usize,
+    require_type: Option<u8>,
+    origin: Vec3,
+    radius: f32,
+    max_results: usize,
+    keep: Option<&dyn Fn(u64) -> bool>,
+) -> Vec<PoolEntitySnapshot> {
+    let out: Vec<PoolEntitySnapshot> =
+        scan_pool_near_inner(base, pool_global_rva, require_type, origin, radius, keep, false)
+            .into_iter()
+            .map(|(snap, _)| snap)
+            .collect();
     nearest_first(out, origin, max_results)
 }
 
@@ -2855,7 +3067,7 @@ pub fn scan_nearby_peds(
     radius: f32,
     max_results: usize,
 ) -> Vec<PoolEntitySnapshot> {
-    scan_nearby_peds_matching(base, origin, radius, max_results, &|_| true)
+    scan_pool_near(base, RVA_PED_POOL, Some(ENTITY_TYPE_PED), origin, radius, max_results, None)
 }
 
 /// Same, only the models `keep` accepts: a crowd never hides them behind `max_results`.
@@ -2866,7 +3078,18 @@ pub fn scan_nearby_peds_matching(
     max_results: usize,
     keep: &dyn Fn(u64) -> bool,
 ) -> Vec<PoolEntitySnapshot> {
-    scan_pool_near(base, RVA_PED_POOL, Some(ENTITY_TYPE_PED), origin, radius, max_results, keep)
+    scan_pool_near(base, RVA_PED_POOL, Some(ENTITY_TYPE_PED), origin, radius, max_results, Some(keep))
+}
+
+/// Single-pass ped pool scan returning `(snapshot, model_key)` sorted nearest-first.
+pub fn scan_nearby_peds_with_models(
+    base: usize,
+    origin: Vec3,
+    radius: f32,
+) -> Vec<(PoolEntitySnapshot, u64)> {
+    let mut out = scan_pool_near_inner(base, RVA_PED_POOL, Some(ENTITY_TYPE_PED), origin, radius, None, true);
+    out.sort_by(|a, b| a.0.pos.dist_sq(origin).total_cmp(&b.0.pos.dist_sq(origin)));
+    out
 }
 
 /// Scans vehicles within `radius` meters of `origin` (for police patrol detection).
@@ -2876,7 +3099,7 @@ pub fn scan_nearby_vehicles(
     radius: f32,
     max_results: usize,
 ) -> Vec<PoolEntitySnapshot> {
-    scan_pool_near(base, RVA_VEHICLE_POOL, None, origin, radius, max_results, &|_| true)
+    scan_pool_near(base, RVA_VEHICLE_POOL, None, origin, radius, max_results, None)
 }
 
 /// Vehicles within `radius` whose model key matches `keep` (filter applied before the cap).
@@ -2887,7 +3110,18 @@ pub fn scan_nearby_vehicles_matching(
     max_results: usize,
     keep: &dyn Fn(u64) -> bool,
 ) -> Vec<PoolEntitySnapshot> {
-    scan_pool_near(base, RVA_VEHICLE_POOL, None, origin, radius, max_results, keep)
+    scan_pool_near(base, RVA_VEHICLE_POOL, None, origin, radius, max_results, Some(keep))
+}
+
+/// Single-pass vehicle pool scan returning `(snapshot, model_key)` sorted nearest-first.
+pub fn scan_nearby_vehicles_with_models(
+    base: usize,
+    origin: Vec3,
+    radius: f32,
+) -> Vec<(PoolEntitySnapshot, u64)> {
+    let mut out = scan_pool_near_inner(base, RVA_VEHICLE_POOL, None, origin, radius, None, true);
+    out.sort_by(|a, b| a.0.pos.dist_sq(origin).total_cmp(&b.0.pos.dist_sq(origin)));
+    out
 }
 
 // ============================================================================
@@ -2899,6 +3133,8 @@ pub struct LocalInputTracker {
     /// Edge already computed for this frame (a VK read twice in one frame keeps its edge).
     sampled: [bool; 256],
     edge: [bool; 256],
+    /// Cached `game_has_focus()` for the current frame (reset in `begin_frame`).
+    focused: Option<bool>,
 }
 
 impl Default for LocalInputTracker {
@@ -2907,24 +3143,27 @@ impl Default for LocalInputTracker {
             prev_keys: [false; 256],
             sampled: [false; 256],
             edge: [false; 256],
+            focused: None,
         }
     }
 }
 
 impl LocalInputTracker {
     pub fn game_has_focus() -> bool {
+        static SELF_PID: OnceLock<u32> = OnceLock::new();
         let fg: HWND = unsafe { GetForegroundWindow() };
         if fg.is_null() {
             return false;
         }
         let mut pid = 0u32;
         unsafe { GetWindowThreadProcessId(fg, &mut pid) };
-        pid == unsafe { GetCurrentProcessId() }
+        pid == *SELF_PID.get_or_init(|| unsafe { GetCurrentProcessId() })
     }
 
     /// Starts a new frame: every VK is sampled at most once until the next call.
     pub fn begin_frame(&mut self) {
         self.sampled = [false; 256];
+        self.focused = None;
     }
 
     pub fn key_just_pressed(&mut self, vk: u8) -> bool {
@@ -2935,8 +3174,9 @@ impl LocalInputTracker {
         if self.sampled[idx] {
             return self.edge[idx];
         }
+        let focused = *self.focused.get_or_insert_with(Self::game_has_focus);
         let down = (unsafe { GetAsyncKeyState(vk as i32) } as u16 & 0x8000) != 0;
-        self.record(idx, down, Self::game_has_focus())
+        self.record(idx, down, focused)
     }
 
     /// The state is followed without focus too: a key still held when the game gets it back is no press.
@@ -3031,8 +3271,94 @@ impl ThreadElection {
     }
 }
 
+/// Frames a cached cabin light stays lit without a fresh update from the elected script thread
+/// (bridges skipped ticks without leaving a light stuck on if the mod stops ticking).
+const CABIN_LIGHT_STALE_FRAMES: i64 = 15;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct CabinLightState {
+    veh: Entity,
+    roof_z: f32,
+    last_set_frame: i64,
+    last_drawn_frame: i64,
+    draws: u64,
+    catchups: u64,
+    gaps: u64,
+    max_gap: i64,
+}
+
+impl CabinLightState {
+    const fn new() -> Self {
+        Self {
+            veh: Entity::NONE,
+            roof_z: 0.0,
+            last_set_frame: -1,
+            last_drawn_frame: -1,
+            draws: 0,
+            catchups: 0,
+            gaps: 0,
+            max_gap: 0,
+        }
+    }
+
+    fn record_draw(&mut self, frame: i64, catchup: bool) {
+        if frame > 0 && self.last_drawn_frame > 0 && frame > self.last_drawn_frame {
+            let delta = frame - self.last_drawn_frame;
+            if delta > 1 {
+                self.gaps += 1;
+                self.max_gap = self.max_gap.max(delta);
+            }
+        }
+        self.draws += 1;
+        if catchup {
+            self.catchups += 1;
+        }
+        if frame > 0 {
+            self.last_drawn_frame = frame;
+        }
+    }
+
+    /// Updates the active target for `frame` and returns `(veh, roof_z)` if it should be drawn now
+    /// (at most once per frame).
+    fn set_and_take_draw(&mut self, veh: Entity, roof_z: f32, frame: i64) -> Option<(Entity, f32)> {
+        if frame > 0 && frame < self.last_drawn_frame {
+            self.last_drawn_frame = -1;
+        }
+        self.veh = veh;
+        self.roof_z = roof_z;
+        self.last_set_frame = frame;
+        if frame > 0 && frame == self.last_drawn_frame {
+            return None;
+        }
+        self.record_draw(frame, false);
+        Some((veh, roof_z))
+    }
+
+    /// Returns `(veh, roof_z)` when a non-elected script thread runs on a frame not drawn yet
+    /// and the cached target is still fresh.
+    fn take_catchup_draw(&mut self, frame: i64) -> Option<(Entity, f32)> {
+        if !self.veh.is_valid() || frame <= 0 || frame == self.last_drawn_frame {
+            return None;
+        }
+        let age = frame - self.last_set_frame;
+        if !(0..=CABIN_LIGHT_STALE_FRAMES).contains(&age) {
+            return None;
+        }
+        self.record_draw(frame, true);
+        Some((self.veh, self.roof_z))
+    }
+
+    fn clear(&mut self) {
+        *self = Self::new();
+    }
+}
+
 static LAST_TICK_FRAME: AtomicI64 = AtomicI64::new(-1);
+static ELECTED_TID: AtomicI64 = AtomicI64::new(-1);
+static ELECTED_SEEN: AtomicI64 = AtomicI64::new(-1);
 static ELECTION: Mutex<ThreadElection> = Mutex::new(ThreadElection::new());
+static CABIN_LIGHT_ACTIVE: AtomicBool = AtomicBool::new(false);
+static CABIN_LIGHT: Mutex<CabinLightState> = Mutex::new(CabinLightState::new());
 
 unsafe extern "C" fn hook_player_ped_id(ctx: *mut NativeContext) {
     let orig_addr = ORIG_PLAYER_PED_ID.load(Ordering::Acquire);
@@ -3046,17 +3372,33 @@ unsafe extern "C" fn hook_player_ped_id(ctx: *mut NativeContext) {
                 .is_ok()
         {
             if let Some(rt) = RUNTIME.get() {
-                let frame = rt.call_i32(native_id::GET_FRAME_COUNT, &[]) as i64;
+                let frame = NativeRuntime::call_i32_noargs(rt.fn_get_frame_count) as i64;
                 if frame > 0 && frame != LAST_TICK_FRAME.load(Ordering::Relaxed) {
-                    let tid = rt.call_i32(native_id::GET_ID_OF_THIS_THREAD, &[]) as i64;
-                    let run = tid > 0
-                        && ELECTION
-                            .lock()
-                            .map(|mut e| e.should_tick(frame, tid))
-                            .unwrap_or(false);
+                    let tid = NativeRuntime::call_i32_noargs(rt.fn_get_thread_id) as i64;
+                    let elected = ELECTED_TID.load(Ordering::Acquire);
+                    let run = if tid <= 0 {
+                        false
+                    } else if elected >= 0 && tid == elected {
+                        ELECTED_SEEN.store(frame, Ordering::Release);
+                        true
+                    } else if elected >= 0 && (0..LOST_FRAMES).contains(&(frame - ELECTED_SEEN.load(Ordering::Acquire))) {
+                        false
+                    } else if let Ok(mut e) = ELECTION.lock() {
+                        if elected >= 0 && e.chosen == elected {
+                            e.chosen_seen = e.chosen_seen.max(ELECTED_SEEN.load(Ordering::Acquire));
+                        }
+                        let ok = e.should_tick(frame, tid);
+                        ELECTED_TID.store(e.chosen, Ordering::Release);
+                        ELECTED_SEEN.store(e.chosen_seen, Ordering::Release);
+                        ok
+                    } else {
+                        false
+                    };
                     if run {
                         LAST_TICK_FRAME.store(frame, Ordering::Relaxed);
                         crate::on_script_frame(rt);
+                    } else if CABIN_LIGHT_ACTIVE.load(Ordering::Acquire) {
+                        rt.draw_cabin_light_catchup(frame);
                     }
                 }
             }
@@ -3122,10 +3464,14 @@ pub fn install_runtime(base: usize) -> bool {
         }
     ));
 
+    let fn_get_frame_count = handlers.get(&native_id::GET_FRAME_COUNT).copied().unwrap_or(0);
+    let fn_get_thread_id = handlers.get(&native_id::GET_ID_OF_THIS_THREAD).copied().unwrap_or(0);
     let rt = NativeRuntime {
         base,
         handlers,
         orig_player_ped_id: ORIG_PLAYER_PED_ID.load(Ordering::Acquire),
+        fn_get_frame_count,
+        fn_get_thread_id,
         prompt_literal,
         awareness,
     };

@@ -219,9 +219,9 @@ impl Default for Config {
 
             spawn_interval_secs: 18.0,
             spawn_chance_scale: 1.0,
-            spawn_distance_min: 22.0,
-            spawn_distance_max: 48.0,
-            despawn_distance: 115.0,
+            spawn_distance_min: 55.0,
+            spawn_distance_max: 110.0,
+            despawn_distance: 150.0,
             hail_distance: 10.5,
             seclusion_min_road_dist: 14.0,
             seclusion_max_witnesses: 1,
@@ -310,12 +310,14 @@ impl Default for Config {
 
 impl Config {
     /// Returns `disabled_controls` filtered so no active native prompt control action is ever blocked.
-    pub fn effective_disabled_controls(&self, active_prompt_actions: &[u32]) -> Vec<u32> {
+    pub fn effective_disabled_controls<'a>(
+        &'a self,
+        active_prompt_actions: &'a [u32],
+    ) -> impl Iterator<Item = u32> + 'a {
         self.disabled_controls
             .iter()
             .copied()
-            .filter(|h| *h != 0 && !active_prompt_actions.contains(h))
-            .collect()
+            .filter(move |h| *h != 0 && !active_prompt_actions.contains(h))
     }
 }
 
@@ -409,7 +411,10 @@ fn parse_u64_list(val: &str) -> Vec<u64> {
 /// Comma / space separated list of lowercase filter tokens (context names or file stems).
 fn parse_token_list(val: &str) -> Vec<String> {
     val.split([',', ' '])
-        .map(|t| t.trim().trim_end_matches(".wav").to_ascii_lowercase())
+        .map(|t| {
+            let low = t.trim().to_ascii_lowercase();
+            low.strip_suffix(".wav").unwrap_or(&low).to_string()
+        })
         .filter(|t| !t.is_empty())
         .collect()
 }
@@ -657,14 +662,14 @@ pub fn parse_ini(input: &str) -> Config {
                 if let Ok(f) = val.parse::<f32>()
                     && f.is_finite()
                 {
-                    cfg.spawn_distance_min = f.clamp(12.0, 60.0);
+                    cfg.spawn_distance_min = f.clamp(12.0, 100.0);
                 }
             }
             ("spawning", "distance_max") => {
                 if let Ok(f) = val.parse::<f32>()
                     && f.is_finite()
                 {
-                    cfg.spawn_distance_max = f.clamp(24.0, 100.0);
+                    cfg.spawn_distance_max = f.clamp(24.0, 160.0);
                 }
             }
             ("spawning", "despawn_distance") => {
@@ -1051,9 +1056,9 @@ storm_blocks_spawn = true
 [spawning]
 frequency_scale = 1.0
 interval_secs = 18.0
-distance_min = 22.0
-distance_max = 48.0
-despawn_distance = 115.0
+distance_min = 55.0
+distance_max = 110.0
+despawn_distance = 150.0
 prefer_offscreen_spawn = true
 
 [encounter]

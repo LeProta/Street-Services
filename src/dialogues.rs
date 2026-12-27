@@ -288,18 +288,22 @@ pub enum Turn {
 
 /// Delay seen between a native speech request and its sound (0.8 s), with a margin.
 const NATIVE_START_SECS: f32 = 1.1;
+/// Max time `Exchange` waits for the audio worker to start submitting the first chunk before counting down anyway.
+const AUDIO_START_WAIT_SECS: f32 = 0.35;
 /// Silence kept between two turns.
 const TURN_GAP_SECS: f32 = 0.25;
 
 /// Who holds the floor.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Speaking {
-    /// `calm`: cut as soon as she is in danger; `phone`: `PhoneTalk` line (keeps holding the phone).
-    Npc { ped: Entity, left: f32, calm: bool, phone: bool },
+    /// `calm`: cut as soon as she is in danger; `phone`: `PhoneTalk` line (keeps holding the phone);
+    /// `dying`: final death cry (only case allowed while dead); `in_service_exit`: `Exit` `sex_finished`
+    /// clip (subsequent goodbye/anecdote queues after it instead of cutting it); `wait_left`: max wait for worker start.
+    Npc { ped: Entity, left: f32, calm: bool, phone: bool, dying: bool, in_service_exit: bool, wait_left: f32 },
     /// Extracted WAV: known duration.
-    PlayerClip { left: f32, calm: bool },
+    PlayerClip { left: f32, calm: bool, wait_left: f32 },
     /// Native speech: ends when `IS_AMBIENT_SPEECH_PLAYING` drops, bounded by the clip length.
-    PlayerNative { elapsed: f32, longest: f32, heard: bool },
+    PlayerNative { elapsed: f32, longest: f32, heard: bool, calm: bool },
     Gap { left: f32 },
 }
 
@@ -344,7 +348,7 @@ impl Exchange {
         if self.speaking.is_some() { None } else { self.queue.pop_front() }
     }
 
-    fn tick(&mut self, dt: f32, native_playing: bool) {
+    fn tick(&mut self, dt: f32, native_playing: bool, audio_started: bool) {
         let dt = dt.max(0.0);
         let done = match &mut self.speaking {
             None => return,
@@ -355,11 +359,18 @@ impl Exchange {
                 }
                 return;
             }
-            Some(Speaking::Npc { left, .. } | Speaking::PlayerClip { left, .. }) => {
-                *left -= dt;
+            Some(Speaking::Npc { left, wait_left, .. } | Speaking::PlayerClip { left, wait_left, .. }) => {
+                if audio_started || *wait_left <= 0.0 {
+                    *wait_left = 0.0;
+                    *left -= dt;
+                } else {
+                    let used = dt.min(*wait_left);
+                    *wait_left -= used;
+                    *left -= dt - used;
+                }
                 *left <= 0.0
             }
-            Some(Speaking::PlayerNative { elapsed, longest, heard }) => {
+            Some(Speaking::PlayerNative { elapsed, longest, heard, .. }) => {
                 *elapsed += dt;
                 *heard |= native_playing;
                 if *heard {
@@ -384,13 +395,13 @@ impl Exchange {
     }
 }
 
-/// All she may still say in danger and shortly after: fear, threat, pain, insult (as the original game uses them).
-/// Everything else belongs to a calm moment.
-const DANGER_CONTEXTS: [&str; 24] = [
+/// All she may still say in danger and shortly after: fear, threat, pain (as the original game uses them).
+/// Everything else (calm lines, insults, shoves, threats to call cops) belongs to a calm moment.
+const DANGER_CONTEXTS: [&str; 18] = [
     "generic_frightened_high", "generic_frightened_med", "generic_shocked_high", "generic_shocked_med", "gun_beg",
-    "phone_surprise_gunfire", "phone_surprise_explosion", "call_cops_threat",
-    "shout_threaten_cop", "dodge", "fight_run", "bump", "fight", "shout_threaten_ped",
-    "generic_curse_med", "generic_curse_high", "generic_insult_med", "generic_insult_high", "shout_insult",
+    "phone_surprise_gunfire", "phone_surprise_explosion",
+    "shout_threaten_cop", "dodge", "fight_run", "fight", "shout_threaten_ped",
+    "generic_curse_high",
     "pain_medium_generic", "pain_high_generic", "death_low_generic", "death_high_short", "death_gargle",
 ];
 /// From the last sign of danger to her next calm line. A cause stays 8 s on her mind first (`Alarm`).
@@ -716,9 +727,17 @@ impl StreetBrain {
     /// The other one followed her until now: she does not cry again at what she just cried at.
     fn take_over(&mut self, other: &mut Self, ped: Entity) {
         if self.ped != ped && other.ped == ped {
-            let mine = std::mem::take(&mut self.soliloquies);
+            let mut merged = std::mem::take(&mut self.soliloquies);
+            let moved = std::mem::take(&mut other.soliloquies);
             *self = other.clone();
-            self.soliloquies.extend(mine);
+            for (p, left) in moved {
+                if let Some((_, cur)) = merged.iter_mut().find(|(ep, _)| *ep == p) {
+                    *cur = cur.max(left);
+                } else {
+                    merged.push((p, left));
+                }
+            }
+            self.soliloquies = merged;
             other.reset();
         }
     }
@@ -797,6 +816,7 @@ impl StreetBrain {
                 self.cry_cooldown = 3.0;
             }
             self.call = None;
+            self.follow_up = None;
             return Some((blow, true));
         }
         if !s.gunfire && !s.explosion {
@@ -805,6 +825,7 @@ impl StreetBrain {
             self.reacted_alarm = true;
             self.urgent_cooldown = 3.0;
             self.call = None;
+            self.follow_up = None;
             return Some((
                 if s.explosion {
                     pick(M::PhoneExplosion, M::StreetExplosion)
@@ -820,29 +841,25 @@ impl StreetBrain {
             self.reacted_armed = true;
             self.urgent_cooldown = 3.0;
             self.call = None;
+            self.follow_up = None;
             return Some((M::EmergencyPlayerArmed, true));
         }
         if s.animal && can_react {
             self.urgent_cooldown = 3.0;
             self.call = None;
+            self.follow_up = None;
             return Some((M::EmergencyHostileAnimal, true));
-        }
-        if s.shocking && self.shocking_cooldown <= 0.0 && !busy {
-            self.shocking_cooldown = 30.0;
-            return Some((M::ShockingScene, false));
-        }
-        if s.unanswered_hail && self.insistent_hail() && !busy {
-            self.follow_up = Some((FollowUp::Dispute, 20.0));
-            return Some((M::PlayerInsistent, false));
         }
         // Taunted, she comes and pushes him: the game's own reaction, not a shove of his.
         let pushes_him = matches!(self.talk, Some((Address::Taunt, ..)));
         if s.on_foot && s.dist < 0.95 && s.speed_mps > 0.8 && self.bump_cooldown <= 0.0 && !pushes_him {
             self.bump_cooldown = 6.0;
+            self.call = None;
             let again = matches!(self.follow_up, Some((FollowUp::Dispute, _)));
             self.bumps = if again { self.bumps.saturating_add(1) } else { 1 };
             // Shoved by an armed man, or in danger: afraid, neither angry nor insulting.
             if s.tense || s.player_armed {
+                self.follow_up = None;
                 return Some((M::Frightened, true));
             }
             self.follow_up = Some((FollowUp::Dispute, 20.0));
@@ -851,7 +868,18 @@ impl StreetBrain {
         let address = std::mem::replace(&mut self.address, s.address);
         if s.released || s.tense {
             self.heard = None;
+            if s.tense {
+                self.follow_up = None;
+            }
             return None;
+        }
+        if s.shocking && self.shocking_cooldown <= 0.0 && !busy {
+            self.shocking_cooldown = 30.0;
+            return Some((M::ShockingScene, false));
+        }
+        if s.unanswered_hail && self.insistent_hail() && !busy {
+            self.follow_up = Some((FollowUp::Dispute, 20.0));
+            return Some((M::PlayerInsistent, false));
         }
         if s.address.is_some() && s.address != address {
             self.heard = s.address.map(|a| (a, 0.0));
@@ -990,6 +1018,7 @@ pub fn abort_player_line(reason: AbortReason) -> Option<PlayerLine> {
         | AbortReason::Police
         | AbortReason::VehicleDisabled
         | AbortReason::VehicleOverturned
+        | AbortReason::VehicleTowed
         | AbortReason::Intruder
         | AbortReason::HostileAnimal => Some(PlayerLine::Danger),
         AbortReason::Assaulted
@@ -997,8 +1026,7 @@ pub fn abort_player_line(reason: AbortReason) -> Option<PlayerLine> {
         | AbortReason::PlayerArmed
         | AbortReason::PlayerInCombat
         | AbortReason::AbruptDrive
-        | AbortReason::RecklessDriving
-        | AbortReason::VehicleTowed => None,
+        | AbortReason::RecklessDriving => None,
     }
 }
 
@@ -1179,6 +1207,8 @@ pub struct DialogueDirector {
     dying: Entity,
     /// Time left before anybody talks again after a cry.
     cry_hush_secs: f32,
+    /// Who cried (forced urgent aborts for *other* NPCs are not silenced by her cry).
+    cry_hush_ped: Entity,
     /// Each woman in danger, and the time left before she is calm again.
     scared: Vec<(Entity, f32)>,
     /// The woman of the current exchange.
@@ -1197,6 +1227,9 @@ impl DialogueDirector {
         self.voice_cooldown_secs = (self.voice_cooldown_secs - dt).max(0.0);
         self.in_car_chatter_cooldown_secs = (self.in_car_chatter_cooldown_secs - dt).max(0.0);
         self.cry_hush_secs = (self.cry_hush_secs - dt).max(0.0);
+        if self.cry_hush_secs <= 0.0 {
+            self.cry_hush_ped = Entity::NONE;
+        }
         self.scared.retain_mut(|(_, left)| {
             *left -= dt;
             *left > 0.0
@@ -1213,11 +1246,11 @@ impl DialogueDirector {
             Some((_, left)) => *left = CALM_AFTER_SECS,
             None => self.scared.push((ped, CALM_AFTER_SECS)),
         }
-        let calm = match self.exchange.speaking {
-            Some(Speaking::Npc { ped: p, calm, .. }) => calm && p == ped,
-            // His line to her too.
-            Some(Speaking::PlayerClip { calm, .. }) => calm && self.talking_to == ped,
-            _ => false,
+        let (calm, cut_npc) = match self.exchange.speaking {
+            Some(Speaking::Npc { ped: p, calm, .. }) => (calm && p == ped, p == ped),
+            // His line to her too (both pack clip and native speech).
+            Some(Speaking::PlayerClip { calm, .. } | Speaking::PlayerNative { calm, .. }) => (calm && self.talking_to == ped, false),
+            _ => (false, false),
         };
         if calm {
             log_line(format_args!("calm line cut: danger"));
@@ -1225,7 +1258,13 @@ impl DialogueDirector {
             self.exchange.speaking = None;
         }
         let mut queue = std::mem::take(&mut self.exchange.queue);
-        queue.retain(|t| self.fits(t));
+        let dropped_opener = queue.iter().any(|t| matches!(t, Turn::Npc(p, DialogueMoment::DuoChatState, _) if *p == ped));
+        queue.retain(|t| {
+            if (calm && cut_npc || dropped_opener) && matches!(t, Turn::Npc(_, DialogueMoment::DuoChatResp, _)) {
+                return false;
+            }
+            self.fits(t)
+        });
         self.exchange.queue = queue;
     }
 
@@ -1245,11 +1284,13 @@ impl DialogueDirector {
     }
 
     fn fits(&self, turn: &Turn) -> bool {
+        self.fits_for(turn, self.talking_to)
+    }
+
+    fn fits_for(&self, turn: &Turn, talking_to: Entity) -> bool {
         match *turn {
             Turn::Npc(ped, moment, cue) => !self.fitting(ped, pack_contexts_for(moment, cue, self.upscale_car)).is_empty(),
-            Turn::Player(line) => {
-                !self.in_danger(self.talking_to) || !is_calm(line)
-            }
+            Turn::Player(line) => !self.in_danger(talking_to) || !is_calm(line),
         }
     }
 
@@ -1259,7 +1300,8 @@ impl DialogueDirector {
         let (ctx, left) = self.voice_pack.play_npc(ped, moment, &contexts, self.line_counter, mix)?;
         let calm = !DANGER_CONTEXTS.contains(&ctx.as_str());
         let phone = moment.starts_with("PhoneTalk");
-        Some(Speaking::Npc { ped, left, calm, phone })
+        let dying = moment == "Dying";
+        Some(Speaking::Npc { ped, left, calm, phone, dying, in_service_exit: false, wait_left: AUDIO_START_WAIT_SECS })
     }
 
     /// Advances the running exchange: the next turn starts once the previous speaker is done.
@@ -1277,8 +1319,8 @@ impl DialogueDirector {
         self.acoustics.tick(cfg.acoustics, dt);
         self.voice_pack.set_debug_log(cfg.debug_log);
         // She dies or despawns in the middle of a line: silence at once.
-        if let Some(Speaking::Npc { ped, .. }) = self.exchange.speaking
-            && !self.has_a_voice(rt, ped)
+        if let Some(Speaking::Npc { ped, dying, .. }) = self.exchange.speaking
+            && !self.has_a_voice_for(rt, ped, dying)
         {
             self.stop_external_voice();
         }
@@ -1297,7 +1339,13 @@ impl DialogueDirector {
             ));
         }
         let native = matches!(self.exchange.speaking, Some(Speaking::PlayerNative { .. }));
-        self.exchange.tick(dt, native && rt.is_ambient_speech_playing(player_ped));
+        let audio_started = self.voice_pack.has_started();
+        self.exchange.tick(dt, native && rt.is_ambient_speech_playing(player_ped), audio_started);
+        if !matches!(self.exchange.speaking, Some(Speaking::Npc { dying: true, .. }))
+            && !self.exchange.queue.iter().any(|t| matches!(t, Turn::Npc(_, DialogueMoment::Dying, _)))
+        {
+            self.dying = Entity::NONE;
+        }
         self.pump(rt, cfg);
         let speaker = self.exchange.speaker(player_ped);
         self.lips.tick(rt, cfg.lip_sync, self.voice_pack.heard().filter(|s| speaker == Some(s.ped)), dt);
@@ -1305,19 +1353,26 @@ impl DialogueDirector {
 
     /// The mod waits: the line she has begun goes on, without her lips.
     pub fn finish_line(&mut self, rt: &NativeRuntime, dt: f32) {
-        if let Some(Speaking::Npc { ped, .. }) = self.exchange.speaking {
-            if self.has_a_voice(rt, ped) {
+        self.cry_hush_secs = (self.cry_hush_secs - dt).max(0.0);
+        if self.cry_hush_secs <= 0.0 {
+            self.cry_hush_ped = Entity::NONE;
+        }
+        if let Some(Speaking::Npc { ped, dying, .. }) = self.exchange.speaking {
+            if self.has_a_voice_for(rt, ped, dying) {
                 self.voice_pack.refresh(Some(self.mix_of(rt, ped)));
-                self.exchange.tick(dt, false);
+                self.exchange.tick(dt, false, self.voice_pack.has_started());
+                if !matches!(self.exchange.speaking, Some(Speaking::Npc { dying: true, .. })) {
+                    self.dying = Entity::NONE;
+                }
             } else {
                 self.stop_external_voice();
             }
         }
     }
 
-    /// The dead are silent, but for their last cry.
-    fn has_a_voice(&self, rt: &NativeRuntime, ped: Entity) -> bool {
-        rt.does_entity_exist(ped) && (ped == self.dying || !rt.is_entity_dead(ped))
+    /// The dead are silent, except for their single death cry.
+    fn has_a_voice_for(&self, rt: &NativeRuntime, ped: Entity, allow_dying: bool) -> bool {
+        rt.does_entity_exist(ped) && ((allow_dying && ped == self.dying) || !rt.is_entity_dead(ped))
     }
 
     /// How `ped` is heard now (an unreadable position counts as next to the camera).
@@ -1349,6 +1404,13 @@ impl DialogueDirector {
         self.moans.reset();
         self.police_hush = false;
         self.police_warned = false;
+        self.finished_said = false;
+        self.dying = Entity::NONE;
+    }
+
+    /// `true` once `maybe_in_service_vocal` played the `Exit` (`sex_finished`) clip for this act.
+    pub fn finished_vocal_played(&self) -> bool {
+        self.finished_said
     }
 
     /// Police nearby (or the player ducking) while she is in the car:
@@ -1376,6 +1438,7 @@ impl DialogueDirector {
         self.voice_pack.stop();
         self.moans.reset();
         self.exchange.clear();
+        self.dying = Entity::NONE;
     }
 
     /// Tier of the player's car, for the car compliments (`nice_car*`, upscale only).
@@ -1415,17 +1478,24 @@ impl DialogueDirector {
             || self.exchange.is_busy()
             || !cfg.external_voice_pack
             || !cfg.npc_moans_enabled
+            || !self.has_a_voice_for(rt, npc_ped, false)
             || rt.is_ambient_speech_playing(player_ped)
             || !self.ensure_npc_voice(rt, npc_ped)
         {
             return;
         }
-        self.finished_said = over;
         self.line_counter = self.line_counter.wrapping_add(1);
         let contexts = npc_in_service_contexts(tier, phase, self.player.1);
-        let clip = self.her_clip(npc_ped, "InService", contexts, self.mix_of(rt, npc_ped));
+        let mut clip = self.her_clip(npc_ped, "InService", contexts, self.mix_of(rt, npc_ped));
+        if over && clip.is_some() {
+            self.finished_said = true;
+            if let Some(Speaking::Npc { in_service_exit, .. }) = &mut clip {
+                *in_service_exit = true;
+            }
+        }
         let dur = if let Some(Speaking::Npc { left, .. }) = clip {
             // His next line waits for the end of this clip.
+            self.talking_to = npc_ped;
             self.exchange.speaking = clip;
             Some(left)
         } else {
@@ -1468,25 +1538,61 @@ impl DialogueDirector {
         self.say(rt, &[Turn::Npc(npc_ped, moment, cue)], cfg, force_voice);
     }
 
+    /// Queues `turns` behind an ongoing `InService` `Exit` (`sex_finished`) clip instead of cutting it mid-word;
+    /// otherwise behaves identically to forced `say`.
+    pub fn say_after_exit(&mut self, rt: &NativeRuntime, turns: &[Turn], cfg: &Config) {
+        if !matches!(self.exchange.speaking, Some(Speaking::Npc { in_service_exit: true, .. })) {
+            self.say(rt, turns, cfg, true);
+            return;
+        }
+        let target = turns
+            .iter()
+            .find_map(|t| if let Turn::Npc(ped, ..) = t { Some(*ped) } else { None })
+            .unwrap_or(self.talking_to);
+        let filtered: Vec<Turn> = turns
+            .iter()
+            .copied()
+            .filter(|t| !self.hushed(t, true) && self.fits_for(t, target))
+            .collect();
+        if filtered.is_empty() || (turns.iter().any(|t| matches!(t, Turn::Npc(..))) && !filtered.iter().any(|t| matches!(t, Turn::Npc(..)))) {
+            return;
+        }
+        self.talking_to = target;
+        self.exchange.queue = filtered.into();
+    }
+
+    fn hushed(&self, turn: &Turn, force: bool) -> bool {
+        if self.cry_hush_secs <= 0.0 {
+            return false;
+        }
+        match *turn {
+            Turn::Npc(ped, moment, _) if !moment.is_cry() => {
+                !force || !self.cry_hush_ped.is_valid() || ped == self.cry_hush_ped
+            }
+            _ => false,
+        }
+    }
+
     /// Runs `turns` one after the other. A forced exchange replaces the pending turns; an optional
     /// one is dropped while somebody speaks or just did.
     pub fn say(&mut self, rt: &NativeRuntime, turns: &[Turn], cfg: &Config, force: bool) {
         if !force && (self.exchange.is_busy() || self.voice_cooldown_secs > 0.0) {
             return;
         }
-        // Never a word right after a cry.
-        let hush = self.cry_hush_secs > 0.0;
-        if let Some(ped) = turns.iter().find_map(|t| if let Turn::Npc(ped, ..) = t { Some(*ped) } else { None }) {
-            self.talking_to = ped;
-        }
+        let had_npc = turns.iter().any(|t| matches!(t, Turn::Npc(..)));
+        let target = turns
+            .iter()
+            .find_map(|t| if let Turn::Npc(ped, ..) = t { Some(*ped) } else { None })
+            .unwrap_or(self.talking_to);
         let turns: Vec<Turn> = turns
             .iter()
             .copied()
-            .filter(|t| !(hush && matches!(t, Turn::Npc(_, m, _) if !m.is_cry())) && self.fits(t))
+            .filter(|t| !self.hushed(t, force) && self.fits_for(t, target))
             .collect();
-        if turns.is_empty() {
+        if turns.is_empty() || (had_npc && !turns.iter().any(|t| matches!(t, Turn::Npc(..)))) {
             return;
         }
+        self.talking_to = target;
         if self.exchange.replace(&turns) {
             self.voice_pack.stop();
         }
@@ -1499,8 +1605,9 @@ impl DialogueDirector {
             self.line_counter = self.line_counter.wrapping_add(1);
             self.exchange.speaking = match turn {
                 Turn::Npc(ped, moment, cue) => {
-                    // She may have died or despawned while he was speaking.
-                    if cfg.external_voice_pack && self.has_a_voice(rt, ped) && self.ensure_npc_voice(rt, ped) {
+                    // She may have died or despawned while he was speaking; only `Dying` may play on a corpse.
+                    let allow_dying = moment == DialogueMoment::Dying;
+                    if cfg.external_voice_pack && self.has_a_voice_for(rt, ped, allow_dying) && self.ensure_npc_voice(rt, ped) {
                         self.play_npc_line(ped, moment, cue, self.mix_of(rt, ped))
                     } else {
                         None
@@ -1521,7 +1628,7 @@ impl DialogueDirector {
             PlayerVoiceSource::Native => {
                 if rt.is_ambient_speech_playing(player_ped) {
                     // The game already makes him speak: that line takes this turn.
-                    return Some(Speaking::PlayerNative { elapsed: 0.0, longest: 2.5, heard: true });
+                    return Some(Speaking::PlayerNative { elapsed: 0.0, longest: 2.5, heard: true, calm: false });
                 }
                 let allowed =
                     filter_player_contexts(contexts, &cfg.player_voice_whitelist, &cfg.player_voice_blacklist);
@@ -1529,7 +1636,7 @@ impl DialogueDirector {
                 let hit = rt.play_ped_ambient_speech_which(player_ped, &rotated);
                 hit.map(|ctx| {
                     let longest = longest_native_line_secs(ctx, is_lucia);
-                    (ctx.to_string(), Speaking::PlayerNative { elapsed: 0.0, longest, heard: false })
+                    (ctx.to_string(), Speaking::PlayerNative { elapsed: 0.0, longest, heard: false, calm: is_calm(line) })
                 })
             }
             PlayerVoiceSource::Pack => self
@@ -1543,7 +1650,7 @@ impl DialogueDirector {
                     self.line_counter,
                     self.mix_of(rt, player_ped),
                 )
-                .map(|(ctx, left)| (ctx, Speaking::PlayerClip { left, calm: is_calm(line) })),
+                .map(|(ctx, left)| (ctx, Speaking::PlayerClip { left, calm: is_calm(line), wait_left: AUDIO_START_WAIT_SECS })),
         }
         .or_else(|| {
             self.log_silent_fallback_once(is_lucia, cfg.player_voice_source);
@@ -1574,6 +1681,7 @@ impl DialogueDirector {
             && moment.is_cry()
         {
             self.cry_hush_secs = left + CRY_HUSH_SECS;
+            self.cry_hush_ped = npc_ped;
         }
         Some(clip)
     }
@@ -1586,11 +1694,15 @@ impl DialogueDirector {
         cfg: &Config,
         dt: f32,
     ) -> Option<DialogueMoment> {
-        let busy = self.exchange.is_busy() || self.voice_cooldown_secs > 0.0;
+        let busy = self.exchange.is_busy() || self.voice_cooldown_secs > 0.0 || self.cry_hush_secs > 0.0;
         self.street.take_over(&mut self.released, scene.ped);
         let scene = StreetScene { tense: self.in_danger(scene.ped), ..*scene };
         let (moment, urgent) = self.street.step(&scene, dt, busy)?;
-        self.say(rt, &[Turn::Npc(scene.ped, moment, VoiceCue::StreetFlirt)], cfg, urgent);
+        let turn = Turn::Npc(scene.ped, moment, VoiceCue::StreetFlirt);
+        if self.hushed(&turn, urgent) {
+            return None;
+        }
+        self.say(rt, &[turn], cfg, urgent);
         Some(moment)
     }
 
@@ -1601,7 +1713,12 @@ impl DialogueDirector {
         if alarm.threatens() {
             let animal = alarm.danger() == Some(StreetDanger::HostileAnimal);
             let scene = StreetScene { ped, dist, phone, animal, ..Default::default() }.alarmed(alarm);
-            self.tick_street_voice(rt, &scene, cfg, 0.0);
+            if self.tick_street_voice(rt, &scene, cfg, 0.0).is_none()
+                && !self.exchange.involves(ped)
+                && dist <= STREET_EARSHOT_M
+            {
+                self.say(rt, &[Turn::Npc(ped, DialogueMoment::Frightened, VoiceCue::PanicFlee)], cfg, true);
+            }
         } else if dist <= STREET_EARSHOT_M {
             self.say(rt, &[Turn::Npc(ped, DialogueMoment::Frightened, VoiceCue::PanicFlee)], cfg, true);
         }
@@ -1614,8 +1731,10 @@ impl DialogueDirector {
         if self.exchange.is_busy() && !self.exchange.involves(scene.ped) {
             return;
         }
+        let busy = self.exchange.is_busy() || self.voice_cooldown_secs > 0.0 || self.cry_hush_secs > 0.0;
         self.released.take_over(&mut self.street, scene.ped);
-        if let Some((moment, urgent)) = self.released.step(scene, dt, self.exchange.is_busy()) {
+        let scene = StreetScene { tense: self.in_danger(scene.ped), ..*scene };
+        if let Some((moment, urgent)) = self.released.step(&scene, dt, busy) {
             self.say(rt, &[Turn::Npc(scene.ped, moment, VoiceCue::StreetFlirt)], cfg, urgent);
         }
     }
@@ -1680,11 +1799,6 @@ impl DialogueDirector {
         self.exchange.is_busy()
     }
 
-    /// Hail key / horn while she already walks to the car: `true` when he insists.
-    pub fn insistent_hail(&mut self) -> bool {
-        self.street.insistent_hail()
-    }
-
     pub fn maybe_in_car_chatter(
         &mut self,
         rt: &NativeRuntime,
@@ -1699,6 +1813,10 @@ impl DialogueDirector {
         }
         let (moment, cue) = match status {
             SeclusionStatus::PoliceNearby => {
+                // Never consume her single warning while someone else holds the floor or cooldown is active.
+                if self.exchange.is_busy() || self.voice_cooldown_secs > 0.0 || self.cry_hush_secs > 0.0 {
+                    return;
+                }
                 if !self.take_police_warning() {
                     return;
                 }
@@ -1706,12 +1824,18 @@ impl DialogueDirector {
                 (DialogueMoment::InCarPoliceNearby, VoiceCue::InCarPoliceWarn)
             }
             SeclusionStatus::WitnessesNearby(_) => {
+                if self.police_hush {
+                    return;
+                }
                 self.in_car_chatter_cooldown_secs = 11.0;
                 (DialogueMoment::InCarWitnesses, VoiceCue::SeclusionHint)
             }
             SeclusionStatus::OnMainRoad
             | SeclusionStatus::HeavyTraffic(_)
             | SeclusionStatus::RestrictedArea => {
+                if self.police_hush {
+                    return;
+                }
                 self.in_car_chatter_cooldown_secs = 14.0;
                 (DialogueMoment::InCarOnRoad, VoiceCue::SeclusionHint)
             }

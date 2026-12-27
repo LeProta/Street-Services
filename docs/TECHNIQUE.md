@@ -17,12 +17,12 @@ These are the working notes behind `street_services.dll`, a native street encoun
 | `src/anim_bridge.rs` | Original to game skeleton map (`SKELETON_RETARGET_MAP`), external manifest (`street_services_anims.ini`), `Enter`/`Loop`/`Exit` phases, seat sync (`SET_SCRIPTED_ANIM_SEAT_OFFSET`), native fallback |
 | `src/camera_fp.rs` | Exterior shot during the talk at the window (`WindowShot`, scripted camera, `[encounter] window_shot`). The mod's own first-person camera is unused: first person (`F7`) comes from outside the mod |
 | `src/world_watch.rs` | 90 foot police models (from the game's model list) and line of sight from the car to a witness or officer, calibrated in game on the first scan |
-| `src/reputation.rs` | Reputation per character and district (`play\mods\street_services_clients.ini`): rank, discount, greeting for regulars, ban from -30 to -15, lasting health recovery bonus |
+| `src/reputation.rs` | Reputation per character and district (`play\mods\street_services_clients.ini`): rank, discount, greeting for regulars, ban from -30 to -15, lasting health recovery bonus. Saves are coalesced on a background writer thread (`street_services_rep_save`) so disk I/O never stalls the script thread |
 | `src/ini_update.rs` | Updates installed `.ini` files with new defaults and keeps the player's settings |
 | `src/events.rs` | One or two muggers who go for the parked car (in the menu or during the talk, never during a service), and the woman when she is their accomplice |
 | `src/voice_pack.rs` | External voice pack in `play\mods\street_services\voices\`: 8 `s_f_y_hooker_*` banks installed, 7 in use, plus one `pain_female_normal_*` bank of cries per voice. Also the game lines extracted for Jason (`player_jason\`) and Lucia (`player_lucia\`), which are the default source. Each woman gets one folder, drawn without replacement from her pool and kept across reloads. Lines rotate per bank and context. The whitelist and blacklist apply live. WAV durations are cached at load time, so the script thread does no I/O |
 | `src/lips.rs` | Lip sync for her lines and for Jason's and Lucia's (`[voices] lip_sync`). Borrows one of the game's face clips in memory for the length of the line, then gives it back (`street_services\voices\lips.bin`) |
-| `src/voice_stream.rs` | Real-time PCM through `waveOut` (audio thread, 4 buffers of 20 ms). Gain, pan and low-pass are updated during the line, and a stop fades out over one buffer. Only mono or stereo PCM16 WAV, decoded within the bytes actually read. Other formats are skipped and logged |
+| `src/voice_stream.rs` | Real-time PCM through `waveOut` (audio thread, 4 buffers of 20 ms, flat ring-buffer echo, sample-rate-scaled cabin and echo filters, `WaveOut` reused across consecutive same-rate lines with a 6 s idle timeout). Gain, pan and low-pass are updated during the line, and a stop fades out over one buffer. Only mono or stereo PCM16 WAV, decoded within the bytes actually read. Other formats are skipped and logged |
 | `src/listener.rs` | Listening point: real camera axes (`GET_GAMEPLAY_CAM_ROT`, or the window shot), distance curve, muffling in a closed car |
 | `src/acoustics.rs` | What the place does to her voice (`[voices] acoustics`): walls, interiors, open doors, tunnels |
 | `src/street_watch.rs` | What alarms each woman on the street (damage, gunfire, explosion, armed player, shocking event, animal) and how she returns to her pose. The reaction itself is the game's |
@@ -108,9 +108,9 @@ Only one person speaks at a time (`Exchange`): an answer starts once the previou
 All options are native prompts in the bottom right corner, localized through `GET_CURRENT_LANGUAGE()`. There is no HUD text at the bottom center.
 
 - The service menu shows four prompts at once (tested 25 Dec 2026). A prompt is only drawn if its action is active while driving. `INPUT_GAME_MENU_OPTION` and `INPUT_GAME_MENU_EXTRA_OPTION` aren't, which is why the mod uses `0x26A18F47` (X) and `0xF2BB78BB` (Y).
-- `_UI_PROMPT_SET_PRIORITY` doesn't change the order of the lines. Judging from screenshots, the game goes from bottom to top through the list `9ea4b81d250db96d.zmt` in `data/control/common.rpf` (cancel is 6th, `0xF2BB78BB` 24th, `0x26A18F47` 55th), then through actions that aren't listed, in the order B, A, X, Y. In the real menu, on keyboard and controller, this gives Quick, Standard, Deluxe, Decline from top to bottom, with no line missing in four captures over 13 s. With `INPUT_CONTEXT_Y` the Deluxe line sometimes went missing. The cause is unknown.
-- `IS_CONTROL_JUST_PRESSED` fires on press and `_UI_PROMPT_IS_JUST_PRESSED` on release. The mod reads the first, and the second only if actions can't be read, so one press gives one event.
-- The six actions in `blocked_controls` are blocked in every prompt group except the hail prompt and "Quit" on its own during the drive. There, only the two on the Cancel button are blocked (`INPUT_VEH_DUCK` and `INPUT_VEH_HEADLIGHT_NEXT`), so he can still get out. Before this was added, holding Y (F) at the window opened the driver's door and put the player outside. The block stays on during the service because the button used to choose may still be held. Retested by holding Y for 1.2 to 1.5 s at the window, in the menu and during the talk, on keyboard and controller: the driver's door doesn't move.
+- `_UI_PROMPT_SET_PRIORITY` doesn't change the order of the lines, but controls which prompt wins when another world prompt shares the same button. Active encounter menus (window, services, chat, quit) register at priority `4` (`3000`, VeryHigh/Max) while ambient hail stays at `2` (`1000`, Normal), and active menu slots call `ENABLE_CONTROL_ACTION` + `SET_INPUT_EXCLUSIVE` so Accept/Decline beat competing world prompts such as gas stations. Judging from screenshots, the game goes from bottom to top through the list `9ea4b81d250db96d.zmt` in `data/control/common.rpf` (cancel is 6th, `0xF2BB78BB` 24th, `0x26A18F47` 55th), then through actions that aren't listed, in the order B, A, X, Y. In the real menu, on keyboard and controller, this gives Quick, Standard, Deluxe, Decline from top to bottom, with no line missing in four captures over 13 s. With `INPUT_CONTEXT_Y` the Deluxe line sometimes went missing. The cause is unknown.
+- `IS_CONTROL_JUST_PRESSED` fires on press and `_UI_PROMPT_IS_JUST_PRESSED` on release. The mod reads the first, and the second only if actions can't be read, so one press gives one event. Live prompt handles are checked every 250 ms (`_UI_PROMPT_IS_VALID` / `_UI_PROMPT_IS_ENABLED`): a disabled slot is re-enabled in place and a dropped handle is re-registered with backoff.
+- The nine actions in `blocked_controls` (the six car actions plus `INPUT_INTERACTION_MENU`, `INPUT_CONTEXT`, and `INPUT_CONTEXT_SECONDARY`) are blocked in every active prompt group except the hail prompt and "Quit" on its own during the drive. There, only the two on the Cancel button are blocked (`INPUT_VEH_DUCK` and `INPUT_VEH_HEADLIGHT_NEXT`), so he can still get out. Before this was added, holding Y (F) at the window opened the driver's door and put the player outside, and world context prompts (e.g. gas pump) could steal Cross / A. The block stays on during the service because the button used to choose may still be held. Retested by holding Y for 1.2 to 1.5 s at the window, in the menu and during the talk, on keyboard and controller: the driver's door doesn't move
 - While the mod's camera (`window_shot`) is on screen, the loader draws the first key bound to A (`Shift` by default) but keeps that key for leaning in the car. The mod reads it directly, only during that shot.
 - The game fades a line's icon while its button is held. A service that costs too much has its text and icon greyed out all the time.
 - `GET_CURRENT_LANGUAGE()` returns the JOAAT hash of `en`, `fr`, `es`, `es-mx`, `de`, `it`, `pt`, `pl`, `ru`, `ja`, `ko`, `zh-hans` or `zh-hant`, and the game's scripts compare it that way. Seen in the menu with the game in that language: French, Russian, Korean, Traditional Chinese. With Japanese or Simplified Chinese set in a copy of the settings, this game switches itself to English and the mod follows (`0x8659ED8` read in Simplified Chinese), so those two translations have not been seen in game. With the game in French, Cyrillic, Japanese, Korean and Chinese letters don't display.
@@ -150,7 +150,7 @@ The DB confidence column mixes the rating given by the database with what was ch
 | Enable a point | `0xFB06C111_111B7D6C` | 3 | read in the game's scripts | closes her point to pedestrians, then reopens it | point left open |
 | Ray and result | `0x5CE1AA79_C886F927` / `0xAEF704E2_12175383` | 8 / 6 | read in the game's scripts, tested in game | nothing between her and the road | no spawn |
 | `SET_VEHICLE_LIGHTS` | `0x6AD35182_9D60F5F1` / `+0x4A93C10` | 3 | corroborated | `lights_off_in_service` (mode 1). Restored with mode 2, then 0 at night, because mode 0 alone leaves the lights off (measured in game). No verified getter | headlights unchanged |
-| `DRAW_LIGHT_WITH_RANGE` | `0xF206D80B_2D261FB3` / `+0x3C07A90` | 7 | disassembled, seen in the game's scripts and in game | cabin light in the menu and during the talk (`cabin_light_in_menu`), redrawn every frame. Also by day, since no verified native reports a tunnel or covered parking. `SET_VEHICLE_INTERIORLIGHT` has no visible effect | no cabin light |
+| `DRAW_LIGHT_WITH_RANGE` | `0xF206D80B_2D261FB3` / `+0x3C07A90` | 7 | disassembled, seen in the game's scripts and in game | cabin light in the menu and during the talk (`cabin_light_in_menu`), redrawn every frame with cross-thread catch-up via the `PLAYER_PED_ID` hook. Also by day, since no verified native reports a tunnel or covered parking. `SET_VEHICLE_INTERIORLIGHT` has no visible effect | no cabin light |
 | `APPLY_FORCE_TO_ENTITY` | `0xCCC0F63B_0EA170A2` / `+0x3C05850` | 13 | corroborated | car rocking (`[ambience]`) | no push |
 | `GET_IS_LOADING_SCREEN_ACTIVE` / `IS_SCREEN_FADED_OUT` / `IS_PLAYER_SWITCH_IN_PROGRESS` | `+0x3CCE040` / `+0x3CD4910` / `+0x445FE00` | 0 | corroborated | pause and loading guard | frozen `GET_FRAME_TIME` only |
 | `ROLL_DOWN_WINDOW` | `0x295C2A6C_00FD3840` / `+0x4A8DA70` | 3 | inferred-medium (corroborated by `story000` scripts) | lowers the left (`0`) or right (`1`) window when she leans in | window unchanged |
@@ -215,7 +215,7 @@ Voices are cut by a detected pause, a loading screen, a fade or a character swit
 
 ### Frame cost of the spot search
 
-The search is spread over several frames, with the rays for one spot and the ground for four spots at most per frame. Measured on 24 Dec 2026: 1.3 to 4 ms at worst per frame, down from 40 to 80 ms. It costs more while an area is loading. The log gives the longest frame.
+The search is spread over several frames, with the rays for one spot and the ground for four spots at most per frame. Measured on 24 Dec 2026: 1.3 to 4 ms at worst per frame, down from 40 to 80 ms. After the 27 Dec 2026 optimizations (single 60 m vehicle scan, cheap geometric filters before raycasts, combined ground material+Z call, zero-copy prop table parsing and binary-searched refused coordinates): **1.01 ms average, 2.30 ms max** across 150 searches while driving at 40–60 km/h. It costs more while an area is loading. The log gives the longest frame.
 
 ### Heuristics measured in game
 
@@ -250,7 +250,7 @@ If the DLL is in `mods` twice under two names, only the first one loaded runs.
 
 ### Pace
 
-She takes a free point where the game makes pedestrians wait or lean, at least 22 m from another woman, best rated first (foot traffic, shops, street lights). The distances in the `.ini` come first, and while driving only points ahead of the car count. With no good point there is no spawn. The mod tries again after 3 s, or 1.5 s while driving if the district has nobody yet.
+She takes a free point where the game makes pedestrians wait or lean, at least 22 m from another woman, best rated first (foot traffic, shops, street lights). Default distances are `distance_min = 55.0`, `distance_max = 110.0`, `despawn_distance = 150.0` with `prefer_offscreen_spawn = true`. While driving, only points ahead of the car count, and `effective_spawn_min_dist` adds a speed-proportional lead (`+2.2 s × speed`, capped below despawn range) so she appears far enough ahead to avoid pop-in; if she finishes loading on screen too close (`reveal_too_close`), the reveal is cancelled. Tested in game on 27 Dec 2026 across 5 districts at 40–60 km/h: 10 spawns at 81–122 m, 0 close pop-in. With no good point there is no spawn. The mod tries again after 3 s, or 1.5 s while driving if the district has nobody yet.
 
 On a dry night, as long as the district has none of the mod's women, the first one comes without a draw and without waiting for the delay between two women (`first_always_comes`). The next ones, and all of them in the rain or by day (`allow_daytime_spawns`), are drawn at 0.55 × district weight × weather × `frequency_scale`. A failed draw is retried after 0.55 × `interval_secs`, and a spawn is followed by a wait of 0.65 × `interval_secs`.
 
@@ -408,14 +408,16 @@ The middle clip starts 0.5 s before the middle phase and stops 0.5 s after it (`
 
 ### Ending or interrupting it
 
-- If he gets out during the drive, in the menu or during the talk, she gets out and walks away (`generic_whatever`). It counts neither as mistreatment nor as a kind goodbye. During a service she gets scared.
+- If he gets out during the drive, while she is still boarding before sitting, in the menu or during the talk, she leaves calmly (`ReturnToStreet` / `CancelCalmly`, `Parting::WalkedOff`, `generic_whatever`). It counts neither as mistreatment nor as a kind goodbye. During a service she gets scared.
 - During the drive, "Quit" appears once the car has been stopped for 0.5 s in a bad place, and `pad_cancel_action` is only read then. `cancel_key` works for the whole drive.
-- With a patrol in sight in the menu, nothing can be paid, the waiting time stops counting, and she says one frightened line per patrol. `mode = off` doesn't do any of this.
-- During a mugging the menu and talk are hidden, nothing can be paid or answered, the car's keys work and the waiting time is frozen. If he calls another woman during a mugging or within 4 s after it and she would refuse, she says nothing, with no insult and no delay.
+- With a patrol in sight in the menu, nothing can be paid, the waiting time stops counting, and she says one frightened line per patrol (even when `affordable_mask == 0`, patrol tension still runs before any no-funds timeout). When patrol tension or witness alert reaches `1.0` (`RaiseWantedByPolice`), the scene runs a fast outro and Jason plays `PlayerLine::Danger`, matching `AbortAndFlee(Police)`. `mode = off` doesn't do any of this.
+- During a mugging the menu and talk are hidden, nothing can be paid or answered, the car's keys work and the waiting time is frozen (including `PostServiceChat` on `snap.attacked`, and `offer_now` is suppressed under patrol, ducking or ambush). If he calls another woman during a mugging or within 4 s after it and she would refuse, she says nothing, with no insult and no delay.
+- Calm aborts (`PlayerArmed`, distant gunfire beyond 25 m) emit `LeaveVehicle { flee: false }` so she walks away without panicking; close gunfire, assault or vehicle emergencies emit `flee: true`. A calm exit while moving fast (`> 3.5 m/s`) skips door-blocked teleportation in `FinishCleanly`.
+- `LightBump` stays silent when parked or during `InService`, and `AbortReason::VehicleTowed` triggers `PlayerLine::Danger`. After `InService`, `ServiceRoundDone` queues `ServedGoodbye` behind any playing `sex_finished` clip (`say_after_exit`) so it is never cut mid-word or duplicated; `Sarcasm` drive-off sets `left_rolling` and skips friendly `generic_bye`.
 - `F7` during a service stops the driver's clip until the next one.
 - A hit or a vehicle impact on her stops everything in every phase, from the approach to the talk. The exception is damage from an accident while driving, which goes through the collision warning.
 
-Tested in game on 26 Dec 2026: getting out in the menu, "Quit" during the drive, a foot patrol in the menu, `F7` in the menu, dangerous driving. Not tested: `F7` during a service, and another woman staying silent within 4 s after a mugging.
+Tested in game on 26–27 Dec 2026: getting out in the menu, "Quit" during the drive, a foot patrol in the menu, `F7` in the menu, dangerous driving, menu, chat and decline, accomplice theft. Not tested in game: `F7` during a service, and another woman staying silent within 4 s after a mugging.
 
 ### When she doesn't want him
 
@@ -441,7 +443,7 @@ With `experimental_scripted_anim = false` or missing dictionaries, the native se
 
 ## Police and witnesses
 
-Police means the vehicles `brigade`, `crake`, `polmav` and `riot` plus 90 foot models (`police_ped_models` adds more). They only count if they can see the car, and stay "close" for 2.5 s afterwards, both for tension and for choosing a place. Officers on foot must also face the car (horizontal cone of ±75°, forward vector read at `+0x50` as in `GET_ENTITY_FORWARD_VECTOR`) or be within 4 m. `mode = off` removes the alerts from patrols and witnesses, but a place with a patrol is still refused. Tested in game with a police car (hidden, then visible) and an officer on foot. Police are filtered before the scan limit, so a crowd can't hide them.
+Police means the vehicles `brigade`, `crake`, `polmav` and `riot` plus 90 foot models (`police_ped_models` adds more). They only count if they can see the car, and stay "close" for 2.5 s afterwards, both for tension and for choosing a place. Officers on foot must also be standing (dead/knocked-out officers on the ground are excluded like civilian witnesses) and face the car (horizontal cone of ±75°, forward vector read at `+0x50` as in `GET_ENTITY_FORWARD_VECTOR`) or be within 4 m. `scan_spot` reads the ped pool and vehicle pool in a single pass each (`scan_nearby_peds_with_models`, `scan_nearby_vehicles_with_models`). `mode = off` removes the alerts from patrols and witnesses, but a place with a patrol is still refused. Tested in game with a police car (hidden, then visible) and an officer on foot. Police are filtered before the scan limit, so a crowd can't hide them.
 
 Line of sight uses `HAS_ENTITY_CLEAR_LOS_TO_COORD` (`0x394591B3_F36240B7`), from the car to the witness's head. The flags aren't documented, so the mod keeps the combination that can see 3 m above the car and can't see 12 m below the ground (`(true, false)` in game). If none works, nothing is filtered. A witness within 4 m always counts.
 
@@ -453,7 +455,7 @@ Patrol tension (`police_tension`, 4.5 s in view) hasn't changed, only the time y
 
 ### Taking money back
 
-There is no time limit as long as the game keeps her character. He finds the money by searching her body with the game's looting (`_FIND_ENTITY_LOOTING_PED` `0x3197B0F7_10D26128` says he is searching her, `_IS_ENTITY_FULLY_LOOTED` `0xFD17A8A9_721BE166` that he has finished; both tested in game, log `loot: he searches her body`). If those functions are missing, standing within 1.6 m on foot is enough. The money is paid through the game's credit function (`+0x011F_C930`, prologue checked). Without it there is no loot, because `SET_PED_MONEY` can crash the game.
+There is no time limit as long as the game keeps her character. He finds the money either by searching her body with the game's looting (`_FIND_ENTITY_LOOTING_PED` `0x3197B0F7_10D26128` says he is searching her, `_IS_ENTITY_FULLY_LOOTED` `0xFD17A8A9_721BE166` that he has finished; both tested in game, log `loot: he searches her body`) or by robbing her alive at gunpoint ("Voler") within 10 m (detected via intimidation + wallet gain, with a 4 s grace window). If the body-loot natives are missing, standing within 1.6 m on foot is enough. The money is paid through the game's credit function (`+0x011F_C930`, prologue checked). Without it there is no loot, because `SET_PED_MONEY` can crash the game.
 
 ### When she steals
 
@@ -570,7 +572,7 @@ Tested in game on 26 Dec 2026 with a test DLL that forces the draw:
 - the player driving off, or getting out first
 - first thief killed, second killed, player killed
 
-One limit showed up: if both doors are blocked or occupied during `FleeingAbort`, she may still be seated when she is released. In the normal DLL this variant is about 9% of muggings and hasn't come up in the random draw yet. The other mugging cases were checked again with the normal DLL.
+One limit showed up: if both doors are blocked or occupied during `FleeingAbort`, she may still be seated when she is released. In the normal DLL this variant is about 9% of muggings and also came up cleanly on the random draw (`muggers=2, steals=true, pulls her out=true`, car stolen cleanly while she fled on foot). The other mugging cases were checked again with the normal DLL.
 
 ### Accomplice
 
@@ -580,9 +582,9 @@ She sits there without fear or comment while the player is in his car, even if h
 
 If the men came to fight, she gets out once the player is outside and hits him with her fists, as one more mugger. Defending himself against her isn't mistreatment, and her money can't be taken from her body.
 
-During a car theft she keeps her seat and leaves with the thief, who always comes alone in that case (`she_rides`). If the theft fails, or the thief gets out or dies, she slides over and drives off alone if the wheel is free (4 s at most, and she waits for the thief to get out). If the wheel is taken, his body is on it or the car is wrecked, she walks away without hitting anyone (`ambush: the theft is off, she leaves alone`, then `she drives off alone` or `the wheel is not for her, she leaves on foot`).
+During a car theft she keeps her seat and leaves with the thief, who always comes alone in that case (`she_rides`). If the theft fails, or the thief gets out or dies, she slides over and drives off alone if the wheel is free (`solo_driver` is tracked by `thief_drives`; 4 s at most, and she waits for the thief to get out). If the wheel is taken, his body is on it or the car is wrecked (including during `DrivesOff` / `SlidesOver`), both leave the car and she walks away without hitting anyone (`ambush: the theft is off, she leaves alone`, then `she drives off alone` or `the wheel is not for her, she leaves on foot`), and dropped accomplices are handed back to `released` via `drain_dropped_accomplices()`. Police patrol tension and witness alert do not build up while she is an accomplice.
 
-When the men are dead or gone, the player is more than 60 m away, the 45 s are up or the mod is paused, she runs and becomes a normal character of the game again. Starting a service makes her an ordinary client again. Log: `ambush: she is with them`, `ambush: she hits him too`.
+When the men are dead or gone, the player is more than 60 m away, the 45 s are up or the mod is paused, she runs (unless `player.is_valid()` is dead) and becomes a normal character of the game again. Starting a service makes her an ordinary client again. Log: `ambush: she is with them`, `ambush: she hits him too`.
 
 Seen in game: she stays seated when he draws a weapon, gets out and hits him once he is outside, and the theft cases listed above. The rest hasn't been tested in game.
 
@@ -600,7 +602,7 @@ When the player dies, the game's sound lasts for about 5 s, then cuts out (measu
 
 ### The right line at the right time
 
-All her lines go through `her_clip` and `fits` in `src/dialogues.rs`. As soon as a danger concerns her (weapon pointed at her, hands up, fleeing, hit, gunfire, explosion, animal), her calm line is cut and the next ones are cancelled. Only fear, threats, pain or a fitting insult get through. A calm line Jason is saying to her is cut too, but those where he warns her, apologizes or calms her down stay. What the game does with Jason's own lines can't be measured: it refuses 6 out of 8 and reports none as spoken. She is calm again 8 s after the reaction ends, and the reaction itself is kept for 8 s.
+All her lines go through `her_clip` and `fits` in `src/dialogues.rs`. As soon as a danger concerns her (weapon pointed at her, hands up, fleeing, hit, gunfire, explosion, animal), her calm line is cut and the next ones are cancelled. Only fear, threats, pain or a fitting insult get through (`DANGER_CONTEXTS` excludes `call_cops_threat`, `bump`, `generic_insult_med`, `generic_insult_high`, `shout_insult` and `generic_curse_med`). Calm lines Jason is saying to her (both pack clips and native speech) and queued `DuoChatResp` replies are cut too, while lines where he warns her, apologizes or calms her down stay. `police_hush` also silences witness and main-road chatter, and `take_police_warning()` is never consumed while someone else holds the floor or during voice cooldown. `StreetBrain::pick_line` suppresses `shocking` remarks and `unanswered_hail` while tense or released, and clears pending `follow_up` under tension. What the game does with Jason's own lines can't be measured: it refuses 6 out of 8 and reports none as spoken. She is calm again 8 s after the reaction ends, and the reaction itself is kept for 8 s.
 
 ### After release
 
@@ -621,7 +623,7 @@ The original game has none specific to these characters. They come from its shar
 
 A punch takes 20 or 30 (measured 4 times), a pistol bullet 46 or 102 (measured). The thresholds (`HURT_LOSS = 31`, `SEVERE_LOSS = 50` in `src/dialogues.rs`) were chosen from those numbers. The original game's thresholds were not found.
 
-No line plays during a cry or for 3 s after it (`CRY_HUSH_SECS`, the delay of her urgent reactions), but a new cry doesn't wait. The level matches her loud lines (−12.6 to −14.6 dBFS against −12.8 to −14.8), so there is no separate gain. If the folder is missing, an error is logged and she stays silent on those hits.
+No line plays during a cry or for 3 s after it (`CRY_HUSH_SECS`, the delay of her urgent reactions), but a new cry doesn't wait, and forced urgent aborts for an unrelated NPC are not silenced by another ped's cry (`cry_hush_ped`; `finish_line` also ticks `cry_hush_secs` down so pending turns never stall). The level matches her loud lines (−12.6 to −14.6 dBFS against −12.8 to −14.8), so there is no separate gain. If the folder is missing, an error is logged and she stays silent on those hits.
 
 ### Distance and level
 

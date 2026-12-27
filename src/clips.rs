@@ -157,7 +157,7 @@ fn read_dir(dir: &Path) -> (Vec<Clip>, bool) {
         let text = path.to_string_lossy().replace('/', "\\");
         if text.len() > MAX_PATH_BYTES {
             log_line(format_args!("clips: {name} left out, path longer than {MAX_PATH_BYTES} bytes"));
-        } else if !std::fs::read(&path).is_ok_and(|b| is_resource(&b)) {
+        } else if !is_resource_file(&path) {
             log_line(format_args!("clips: {name} left out, damaged file"));
         } else if let Ok(path) = CString::new(text) {
             list.push(Clip { name, path, handle: 0, file_type: 0, hash: 0, key: 0, ready: false, index: None, slot: NO_SLOT });
@@ -167,10 +167,25 @@ fn read_dir(dir: &Path) -> (Vec<Clip>, bool) {
     (list, incomplete)
 }
 
-/// `RSC8`, a version, then two sizes that add up to the rest of the file: the game does not check.
-fn is_resource(b: &[u8]) -> bool {
-    let word = |at: usize| u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]);
-    b.len() > 16 && b.starts_with(b"RSC8") && b[4] != 0 && b.len() as u64 == 16 + u64::from(word(8) & 0x7FFF_FFF0) + u64::from(word(12) & 0xFFFF_FFF0)
+/// Validates a `.zcd` header by reading only its first 16 bytes instead of the whole archive.
+fn is_resource_file(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let Ok(meta) = f.metadata() else {
+        return false;
+    };
+    let mut head = [0u8; 16];
+    f.read_exact(&mut head).is_ok() && is_resource_header(&head, meta.len())
+}
+
+fn is_resource_header(head: &[u8; 16], file_len: u64) -> bool {
+    let word = |at: usize| u32::from_le_bytes([head[at], head[at + 1], head[at + 2], head[at + 3]]);
+    file_len > 16
+        && head.starts_with(b"RSC8")
+        && head[4] != 0
+        && file_len == 16 + u64::from(word(8) & 0x7FFF_FFF0) + u64::from(word(12) & 0xFFFF_FFF0)
 }
 
 /// Address of the virtual function at `offset` of `obj`.
@@ -187,31 +202,19 @@ impl Clips {
     fn usable(&self) -> bool {
         !self.incomplete && self.list.iter().all(|c| c.index.is_some())
     }
-
-    /// The clips into the raw streamer, which gives them their type and the hash of their name.
-    unsafe fn prepare(&mut self, raw: usize) {
-        let id: unsafe extern "system" fn(usize) -> u32 = unsafe { std::mem::transmute(method(raw, COLLECTION_ID)) };
-        let add: unsafe extern "system" fn(usize, *const std::ffi::c_char) -> u64 = unsafe { std::mem::transmute(method(raw, ENTRY_INDEX)) };
-        let id = unsafe { id(raw) };
-        self.raw_id = Some(id);
-        for c in &mut self.list {
-            let entry = unsafe { add(raw, c.path.as_ptr()) } as u16;
-            if entry == u16::MAX {
-                log_line(format_args!("clips: {} refused by the raw streamer", c.name));
-                continue;
-            }
-            c.handle = id << 16 | u32::from(entry);
-            c.file_type = unsafe { ask(raw, FILE_TYPE, c.handle) } as u32;
-            c.hash = unsafe { ask(raw, HASH32, c.handle) } as u32;
-            c.key = unsafe { ask(raw, HASH64, c.handle) };
-            c.ready = c.hash != 0;
-        }
-    }
 }
 
-impl Clip {
+/// Metadata needed to query a clip's store slot without holding `CLIPS` locked.
+#[derive(Clone, Copy)]
+struct SlotQuery {
+    file_type: u32,
+    hash: u32,
+    key: u64,
+}
+
+impl SlotQuery {
     /// The place the store of its type has for its name.
-    unsafe fn find_slot(&self, game: &Game) -> u32 {
+    unsafe fn find_slot(self, game: &Game) -> u32 {
         #[repr(C)]
         struct Key {
             kind: u32,
@@ -235,63 +238,115 @@ enum Answer {
     Game,
     /// Already registered.
     Known(u32),
-    /// Position in the list and handle to register instead.
-    Ours(usize, u32),
+    /// Position in the list, handle to register instead, and store query metadata.
+    Ours(usize, u32, SlotQuery),
+}
+
+/// Registers every clip in the raw streamer without holding `clips` locked during game calls.
+unsafe fn ensure_prepared(game: &Game, clips: &Mutex<Clips>) -> Option<u32> {
+    let paths: Vec<(String, CString)> = {
+        let guard = lock(clips);
+        if let Some(id) = guard.raw_id {
+            return Some(id);
+        }
+        guard.list.iter().map(|c| (c.name.clone(), c.path.clone())).collect()
+    };
+    let raw = unsafe { *(game.raw as *const usize) };
+    if raw == 0 {
+        return None;
+    }
+    let id_fn: unsafe extern "system" fn(usize) -> u32 = unsafe { std::mem::transmute(method(raw, COLLECTION_ID)) };
+    let add: unsafe extern "system" fn(usize, *const std::ffi::c_char) -> u64 = unsafe { std::mem::transmute(method(raw, ENTRY_INDEX)) };
+    let id = unsafe { id_fn(raw) };
+    let mut prepared = Vec::with_capacity(paths.len());
+    for (name, path) in &paths {
+        let raw_entry = unsafe { add(raw, path.as_ptr()) };
+        if raw_entry >= u64::from(u16::MAX) {
+            log_line(format_args!("clips: {name} refused by the raw streamer"));
+            prepared.push((0u32, 0u32, 0u32, 0u64, false));
+            continue;
+        }
+        let handle = id << 16 | (raw_entry as u32);
+        let file_type = unsafe { ask(raw, FILE_TYPE, handle) } as u32;
+        let hash = unsafe { ask(raw, HASH32, handle) } as u32;
+        let key = unsafe { ask(raw, HASH64, handle) };
+        prepared.push((handle, file_type, hash, key, hash != 0));
+    }
+    let mut guard = lock(clips);
+    if let Some(existing) = guard.raw_id {
+        return Some(existing);
+    }
+    guard.raw_id = Some(id);
+    for (c, (handle, file_type, hash, key, ready)) in guard.list.iter_mut().zip(prepared) {
+        (c.handle, c.file_type, c.hash, c.key, c.ready) = (handle, file_type, hash, key, ready);
+    }
+    Some(id)
 }
 
 unsafe fn answer(game: &Game, clips: &Mutex<Clips>, handle: u32) -> Answer {
-    let mut clips = lock(clips);
-    if clips.raw_id.is_none() {
-        let raw = unsafe { *(game.raw as *const usize) };
-        if raw == 0 {
-            return Answer::Game;
-        }
-        unsafe { clips.prepare(raw) };
-    }
-    if clips.raw_id == Some(handle >> 16) {
+    let Some(raw_id) = (unsafe { ensure_prepared(game, clips) }) else {
+        return Answer::Game;
+    };
+    if raw_id == (handle >> 16) {
         return Answer::Game;
     }
+    // Call game streaming methods completely outside `CLIPS` lock to prevent re-entrancy deadlocks.
     let from = unsafe { (game.collection)(*(game.registry as *const usize), handle) };
     if from == 0 {
         return Answer::Game;
     }
     // The hash only for a type of ours: the models alone are over a hundred thousand files.
     let file_type = unsafe { ask(from, FILE_TYPE, handle) } as u32;
-    if !clips.list.iter().any(|c| c.ready && c.file_type == file_type) {
+    let type_known = lock(clips).list.iter().any(|c| c.ready && c.file_type == file_type);
+    if !type_known {
         return Answer::Game;
     }
     let hash = unsafe { ask(from, HASH32, handle) } as u32;
-    let Some(i) = clips.list.iter().position(|c| c.ready && c.file_type == file_type && c.hash == hash) else { return Answer::Game };
-    let c = &clips.list[i];
+    let found = {
+        let guard = lock(clips);
+        guard
+            .list
+            .iter()
+            .position(|c| c.ready && c.file_type == file_type && c.hash == hash)
+            .map(|i| {
+                let c = &guard.list[i];
+                (i, c.handle, c.index, c.slot, SlotQuery { file_type: c.file_type, hash: c.hash, key: c.key })
+            })
+    };
+    let Some((i, ours, index, slot, query)) = found else { return Answer::Game };
     // The game stops when a name it is using is registered again, and drops some files when a save is loaded.
-    match c.index {
-        Some(index) if c.slot != NO_SLOT && unsafe { c.find_slot(game) } == c.slot => Answer::Known(index),
-        _ => Answer::Ours(i, c.handle),
+    match index {
+        Some(idx) if slot != NO_SLOT && unsafe { query.find_slot(game) } == slot => Answer::Known(idx),
+        _ => Answer::Ours(i, ours, query),
     }
 }
 
-/// `clips` is never locked while the game's function runs.
+/// `clips` is never locked while any game streaming function runs.
 unsafe fn register(game: &Game, clips: &Mutex<Clips>, orig: RegisterFn, out: *mut u32, handle: u32) {
-    let (i, ours) = match unsafe { answer(game, clips, handle) } {
+    let (i, ours, query) = match unsafe { answer(game, clips, handle) } {
         Answer::Game => {
             unsafe { orig(out, handle) };
             return;
         }
         Answer::Known(index) => return unsafe { *out = index },
-        Answer::Ours(i, ours) => (i, ours),
+        Answer::Ours(i, ours, query) => (i, ours, query),
     };
     // The result is in `*out`: what the function returns means nothing.
     unsafe { orig(out, ours) };
     let index = unsafe { *out };
-    if index == REFUSED {
+    let fallback_out = if index == REFUSED {
         unsafe { orig(out, handle) };
-    }
+        unsafe { *out }
+    } else {
+        index
+    };
+    let new_slot = if index != REFUSED { unsafe { query.find_slot(game) } } else { NO_SLOT };
     let mut clips = lock(clips);
     let c = &mut clips.list[i];
     if index != REFUSED {
         c.index = Some(index);
-        c.slot = unsafe { c.find_slot(game) };
-    } else if unsafe { *out } != REFUSED {
+        c.slot = new_slot;
+    } else if fallback_out != REFUSED {
         // The game took its own file and not this one.
         (c.ready, c.index) = (false, None);
         return log_line(format_args!("clips: {} refused by the game, its own clip stays", c.name));

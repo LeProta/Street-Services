@@ -71,7 +71,7 @@ use crate::npc_spawn::{
 };
 use crate::prompts::{PromptActions, PromptController, PromptGroup, apply_prompt_events};
 use crate::listener::{Listener, gameplay_camera_axes, is_cabin_muffled};
-use crate::street_watch::{Alarm, PlayerState, Released, StreetDanger, addresses, danger_near, follow_released, scene_near, stares_at, watch_released};
+use crate::street_watch::{Alarm, DamageWatch, PlayerState, Released, StreetDanger, addresses, danger_near, follow_released, scene_near, stares_at, watch_released};
 use crate::vehicle_interaction::{
     AbortReason, ChatTone, EncounterPhase, GiveUpReason, InteractionController, MachineCommand, Parting,
     VehicleTier, WarnKind, classify_vehicle_model, compute_window_door_offset,
@@ -80,7 +80,7 @@ use crate::vehicle_interaction::{
 };
 use crate::voice_pack::VoicePack;
 use crate::walk::{Order, WALK_MPS, Walk};
-use crate::zones::{ZoneDef, in_active_zone, resolve_zone, street_closed};
+use crate::zones::{ZoneDef, resolve_zone, street_closed};
 
 /// Verified `player_lucia` model keys (`name64` variants and `joaat` form).
 /// The original game's `mini@prostitutes@sexnorm_veh` `_male` driver clips are anatomically rigged for Jason.
@@ -121,10 +121,10 @@ const PARKED_SCAN_SECS: f32 = 2.0;
 /// The car stands still.
 const STOPPED_MPS: f32 = 0.3;
 
-/// She offers once the car stands still and nobody is speaking, as long as the menu is up (`due`: she has not yet).
-fn offer_now(due: &mut bool, phase: EncounterPhase, speed_mps: f32, talking: bool) -> bool {
+/// She offers once the car stands still, nobody is speaking, and no patrol/ducking/ambush blocks the menu.
+fn offer_now(due: &mut bool, phase: EncounterPhase, speed_mps: f32, talking: bool, blocked: bool) -> bool {
     *due &= phase == EncounterPhase::ServiceSelection;
-    let now = *due && speed_mps < STOPPED_MPS && !talking;
+    let now = *due && speed_mps < STOPPED_MPS && !talking && !blocked;
     *due &= !now;
     now
 }
@@ -223,6 +223,12 @@ fn cam_right_vector(cam_pos: Vec3, player_pos: Vec3, player_heading_rad: f32) ->
 
 /// He picks the cash up on foot this close to her body (m).
 const LOOT_PICKUP_DIST_M: f32 = 1.6;
+/// Maximum distance (m) tying a live weapon hold-up ("Voler") to a tracked woman.
+const HOLDUP_DIST_M: f32 = 10.0;
+/// Grace window (s) after intimidation ends so cash handed over or dropped at her feet still counts.
+const HOLDUP_GRACE_SECS: f32 = 4.0;
+/// Upper bound on native NPC pocket cash jump accepted as a hold-up handover.
+const HOLDUP_MAX_POCKET_GAIN: i64 = 200;
 /// Wait after a pay-in the game refused.
 const LOOT_RETRY_SECS: f32 = 2.0;
 /// `GET_VEHICLE_DOOR_LOCK_STATUS`: locked, and the unlocked value written instead (original numbering).
@@ -451,6 +457,8 @@ struct ModState {
     suspended: bool,
     /// No new try before this many seconds after a refused pay-in.
     loot_retry_secs: f32,
+    /// Player wallet balance seen on the previous on-foot loot tick (detects live hold-up payouts).
+    loot_last_cash: Option<i64>,
     /// The current protagonist is Lucia (client record in use).
     is_lucia: bool,
     /// Car unlocked for her and its former lock status.
@@ -463,6 +471,10 @@ struct ModState {
     duo_chat_pair: Option<(Entity, Entity, f32)>,
     input: LocalInputTracker,
     last_player_model_key: u64,
+    /// Cached `(player_ped, model_key) -> is_lucia` so `IS_PED_MALE` is not called every frame.
+    cached_is_lucia: Option<(Entity, u64, bool)>,
+    /// Cached `(player_ped, model_key) -> SKEL_Head bone index`.
+    cached_player_head_bone: Option<(Entity, u64, i32)>,
     /// Her walk to the window.
     approach: Walk,
     /// Active walk-around detour when boarding was accepted from the driver (left) window.
@@ -490,8 +502,11 @@ struct ModState {
     lights_forced_off: bool,
     /// Vehicle the handbrake / lights overrides were applied to.
     overrides_veh: Entity,
-    /// She already took fright at the current police tension build-up.
-    police_tension_warned: bool,
+    /// She already took fright at the current patrol tension / witness alert build-up.
+    patrol_tension_warned: bool,
+    witness_alert_warned: bool,
+    /// District of the accomplice currently fighting/riding with the ambush (for `released` pain/death cries).
+    accomplice_zone: Option<std::sync::Arc<zones::ZoneDef>>,
     /// Pool address of the policeman currently registered in the player's awareness manager.
     awareness_ped_addr: Option<usize>,
     suspension_t_prev: f32,
@@ -554,6 +569,7 @@ impl ModState {
             pause_clock: PauseClock::default(),
             suspended: false,
             loot_retry_secs: 0.0,
+            loot_last_cash: None,
             is_lucia: false,
             unlocked_doors: Vec::new(),
             duo_chat_cooldown: 12.0,
@@ -561,6 +577,8 @@ impl ModState {
             duo_chat_pair: None,
             input: LocalInputTracker::default(),
             last_player_model_key: 0,
+            cached_is_lucia: None,
+            cached_player_head_bone: None,
             approach: Walk::default(),
             boarding_detour_active: false,
             boarding_detour_elapsed: 0.0,
@@ -576,7 +594,9 @@ impl ModState {
             handbrake_on: false,
             lights_forced_off: false,
             overrides_veh: Entity::NONE,
-            police_tension_warned: false,
+            patrol_tension_warned: false,
+            witness_alert_warned: false,
+            accomplice_zone: None,
             awareness_ped_addr: None,
             suspension_t_prev: 0.0,
             scene_requested: false,
@@ -689,6 +709,8 @@ impl ModState {
         );
         if talking && veh_ok && cfg.cabin_light_in_menu {
             rt.draw_cabin_light(veh);
+        } else {
+            rt.clear_cabin_light();
         }
     }
 
@@ -824,8 +846,10 @@ impl ModState {
                 Some(StreetDanger::ArmedPlayer) => !defends && !self.wronged.contains(ped) && rt.is_ped_intimidated(*ped),
                 _ => false,
             };
-            // Her death counts by itself, and an accomplice is no victim.
-            his && !self.settled.contains(ped) && !rt.is_entity_dead(*ped)
+            // Her death counts by itself, and an accomplice or pickpocket returning stolen money is no victim.
+            his && !self.settled.contains(ped)
+                && !rt.is_entity_dead(*ped)
+                && !self.loot.entries().iter().any(|e| e.ped == *ped && e.thief)
         });
         if let Some((ped, zone, _)) = new {
             let zone = zone.clone();
@@ -861,37 +885,151 @@ impl ModState {
         }
     }
 
-    /// Cash on her body: his once he has searched it, the game's own way (once he is next to it, on a game without these natives).
-    fn tick_loot_pickup(&mut self, rt: &NativeRuntime, player_ped: Entity) {
+    /// Cash she carries: credited once he searches her body OR robs her alive under gunpoint ("Voler").
+    fn tick_loot_pickup(&mut self, rt: &NativeRuntime, player_ped: Entity, dt: f32) {
         if self.loot.entries().is_empty() || rt.is_ped_in_any_vehicle(player_ped) {
+            self.loot_last_cash = None;
             return;
         }
+        let cur_cash = query_wallet_cash(rt, player_ped);
+        self.tick_loot_pickup_with_wallet(rt, player_ped, dt, cur_cash);
+    }
+
+    /// Core loot detection separated from raw inventory reads for unit testing.
+    fn tick_loot_pickup_with_wallet(
+        &mut self,
+        rt: &NativeRuntime,
+        player_ped: Entity,
+        dt: f32,
+        cur_cash: Option<i64>,
+    ) {
+        if self.loot.entries().is_empty() || rt.is_ped_in_any_vehicle(player_ped) {
+            self.loot_last_cash = None;
+            return;
+        }
+        let wallet_gain = match (self.loot_last_cash, cur_cash) {
+            (Some(prev), Some(now)) if now > prev => Some(now - prev),
+            _ => None,
+        };
+        self.loot_last_cash = cur_cash;
         let pos = rt.get_entity_coords(player_ped);
-        let found = self.loot.entries_mut().iter_mut().find_map(|e| {
-            if !rt.does_entity_exist(e.ped) || !rt.is_entity_dead(e.ped) {
-                return None;
+        let mut body_hit: Option<(Entity, i64, bool, &'static str)> = None;
+        let mut retry_hit: Option<(Entity, i64)> = None;
+        let mut holdup_hit: Option<(Entity, f32, i64)> = None;
+
+        for e in self.loot.entries_mut().iter_mut() {
+            if !rt.does_entity_exist(e.ped) {
+                continue;
             }
-            let taken = match rt.body_search(e.ped) {
+            e.threatened_secs = (e.threatened_secs - dt.max(0.0)).max(0.0);
+            let dead = rt.is_entity_dead(e.ped);
+            let her_pos = rt.get_entity_coords(e.ped);
+            let dist = her_pos.dist(pos);
+            if !dead && rt.is_ped_intimidated(e.ped) && dist <= HOLDUP_DIST_M {
+                e.threatened_secs = HOLDUP_GRACE_SECS;
+                e.threatened_pos = Some(her_pos);
+            }
+            if let Some(pending) = e.pending_credit {
+                if retry_hit.is_none() {
+                    retry_hit = Some((e.ped, pending));
+                }
+                continue;
+            }
+            let (taken, reason) = match rt.body_search(e.ped) {
                 Some((by, emptied)) => {
+                    if !emptied {
+                        e.seen_unlooted = true;
+                    }
                     if by == player_ped && !e.searched {
                         e.searched = true;
-                        log_line(format_args!("loot: he searches her body (emptied={emptied})"));
+                        log_line(format_args!(
+                            "loot: he searches her {} (emptied={emptied})",
+                            if dead { "body" } else { "alive" }
+                        ));
                     }
-                    e.searched && emptied
+                    if dead {
+                        (e.searched && emptied, "body_search(dead)")
+                    } else if e.searched && emptied {
+                        (true, "body_search(alive)")
+                    } else if e.seen_unlooted && emptied && e.threatened_secs > 0.0 && dist <= HOLDUP_DIST_M {
+                        (true, "intimidated+emptied")
+                    } else {
+                        (false, "")
+                    }
                 }
-                None => rt.get_entity_coords(e.ped).dist(pos) <= LOOT_PICKUP_DIST_M,
+                None => (dead && dist <= LOOT_PICKUP_DIST_M, "distance(dead)"),
             };
-            taken.then_some((e.ped, e.cash))
-        });
-        if let Some((ped, cash)) = found
-            && self.loot_retry_secs <= 0.0
-            && can_credit_wallet(rt)
+            if taken && body_hit.is_none() {
+                body_hit = Some((e.ped, e.cash, !dead, reason));
+            } else if !dead
+                && e.threatened_secs > 0.0
+                && let Some(gain) = wallet_gain
+                && gain <= e.cash.max(HOLDUP_MAX_POCKET_GAIN)
+            {
+                let d = e.threatened_pos.map_or(dist, |p| p.dist(pos));
+                if d <= HOLDUP_DIST_M && holdup_hit.is_none_or(|(_, best_d, _)| d < best_d) {
+                    holdup_hit = Some((e.ped, d, e.cash));
+                }
+            }
+        }
+
+        // If both a dead-body search and a separate live hold-up fire on the same frame,
+        // preserve the live hold-up's extra payout on its entry so the next tick credits it.
+        if let Some((h_ped, _, h_cash)) = holdup_hit
+            && let Some(gain) = wallet_gain
+            && body_hit.is_some_and(|(b_ped, ..)| b_ped != h_ped)
+            && let Some(e) = self.loot.entries_mut().iter_mut().find(|e| e.ped == h_ped)
         {
-            let before = query_wallet_cash(rt, player_ped);
-            // Paid all the same if the balance went up: never credited twice.
-            let credited = credit_wallet_cash(rt, cash)
-                || before.is_some_and(|b| query_wallet_cash(rt, player_ped).is_some_and(|now| now > b));
-            self.loot_tried(ped, cash, credited);
+            let extra = (h_cash - gain).max(0);
+            log_line(format_args!(
+                "loot: live hold-up queued (intimidated+wallet), game gave ${gain}, extra=${extra}"
+            ));
+            e.pending_credit = Some(extra);
+        }
+
+        let found = if let Some((ped, cash, live, reason)) = body_hit {
+            let amount = if live {
+                if let Some(gain) = wallet_gain.filter(|&g| g <= cash.max(HOLDUP_MAX_POCKET_GAIN)) {
+                    let extra = (cash - gain).max(0);
+                    log_line(format_args!("loot: live hold-up ({reason}), game gave ${gain}, extra=${extra}"));
+                    extra
+                } else {
+                    log_line(format_args!("loot: live hold-up ({reason}), cash=${cash}"));
+                    cash
+                }
+            } else {
+                cash
+            };
+            if live && let Some(e) = self.loot.entries_mut().iter_mut().find(|e| e.ped == ped) {
+                e.pending_credit = Some(amount);
+            }
+            Some((ped, amount))
+        } else if let Some((ped, _, cash)) = holdup_hit
+            && let Some(gain) = wallet_gain
+        {
+            let extra = (cash - gain).max(0);
+            log_line(format_args!(
+                "loot: live hold-up (intimidated+wallet), game gave ${gain}, extra=${extra}"
+            ));
+            if let Some(e) = self.loot.entries_mut().iter_mut().find(|e| e.ped == ped) {
+                e.pending_credit = Some(extra);
+            }
+            Some((ped, extra))
+        } else {
+            retry_hit
+        };
+
+        if let Some((ped, cash)) = found {
+            if cash == 0 {
+                self.loot_tried(ped, 0, true);
+            } else if self.loot_retry_secs <= 0.0 && can_credit_wallet(rt) {
+                let before = query_wallet_cash(rt, player_ped);
+                // Paid all the same if the balance went up: never credited twice.
+                let credited = credit_wallet_cash(rt, cash)
+                    || before.is_some_and(|b| query_wallet_cash(rt, player_ped).is_some_and(|now| now > b));
+                self.loot_last_cash = query_wallet_cash(rt, player_ped);
+                self.loot_tried(ped, cash, credited);
+            }
         }
     }
 
@@ -909,6 +1047,7 @@ impl ModState {
 
     /// Undoes the handbrake / headlights overrides the mod applied, on the car it applied them to.
     fn release_vehicle_overrides(&mut self, rt: &NativeRuntime) {
+        rt.clear_cabin_light();
         let veh = std::mem::replace(&mut self.overrides_veh, Entity::NONE);
         let brake = std::mem::take(&mut self.handbrake_on);
         let lights = std::mem::take(&mut self.lights_forced_off);
@@ -957,12 +1096,10 @@ impl ModState {
         });
     }
 
-    /// Every street NPC, waiting or walking home, reacts by herself like any pedestrian. The mod says her
-    /// line, lets her go once she leaves for good, and sends her back to her pose after a mere alert.
-    fn tick_street_dangers(
+    fn tick_street_dangers_with(
         &mut self,
         rt: &NativeRuntime,
-        player_ped: Entity,
+        player: PlayerState,
         player_pos: Vec3,
         dt: f32,
         cfg: &config::Config,
@@ -977,7 +1114,6 @@ impl ModState {
             self.street_scan = (STREET_SCAN_SECS, self.street_scan.1.wrapping_add(1));
             scanned = Some(self.street_scan.1 % self.street_npcs.len());
         }
-        let player = PlayerState::read(rt, player_ped);
         let mut nearest = (f32::INFINITY, Entity::NONE);
         let mut scared = Vec::new();
         for (i, npc) in self.street_npcs.iter_mut().enumerate() {
@@ -1004,6 +1140,7 @@ impl ModState {
                 scared.push(i);
             } else if !npc.returning_home {
                 let busy = rt.is_ped_in_combat(npc.ped)
+                    || rt.is_ped_intimidated(npc.ped)
                     || (!player.in_vehicle && dist < AT_ARMS_LENGTH_M)
                     || npc.phone_call != held::PhoneCall::None;
                 if npc.alarm.back_to_post(rt.is_ped_in_scenario(npc.ped), busy, dt) {
@@ -1030,7 +1167,12 @@ impl ModState {
             }
             // One voice at a time: the nearest one, without cutting an active encounter line.
             if npc.ped == nearest.1 && (self.engaged_npc.is_none() || !self.dialogues.is_talking()) {
-                self.dialogues.street_panic(rt, npc.ped, nearest.0, &npc.alarm, phone_pose(npc.waiting_scenario), cfg);
+                let eff_phone = if npc.returning_home || (!rt.is_ped_in_scenario(npc.ped) && npc.phone_call == held::PhoneCall::None) {
+                    crate::npc_spawn::PhonePose::None
+                } else {
+                    phone_pose(npc.waiting_scenario)
+                };
+                self.dialogues.street_panic(rt, npc.ped, nearest.0, &npc.alarm, eff_phone, cfg);
             }
             // The game already makes her go, at her own pace: no task of ours on top of it.
             let_go(rt, &mut self.released, &npc, false, player_pos);
@@ -1039,11 +1181,18 @@ impl ModState {
 
     /// Let go by the mod, or on her way back to her spot (no encounter for now): she only speaks when he
     /// hurts, threatens or shoves her.
-    fn tick_released(&mut self, rt: &NativeRuntime, player_ped: Entity, player_pos: Vec3, dt: f32, cfg: &config::Config) {
+    fn tick_released_with(
+        &mut self,
+        rt: &NativeRuntime,
+        player_ped: Entity,
+        player: PlayerState,
+        player_pos: Vec3,
+        dt: f32,
+        cfg: &config::Config,
+    ) {
         if self.released.is_empty() && self.street_npcs.iter().all(ActiveStreetNpc::open_to_him) {
             return;
         }
-        let player = PlayerState::read(rt, player_ped);
         let mut dead = Vec::new();
         let nearest = self.nearest_out_of_reach(rt, player, player_pos, dt, cfg, &mut dead);
         for w in &self.released {
@@ -1107,9 +1256,13 @@ impl ModState {
         if cfg.debug_log {
             log_line(format_args!("street NPC leaves: {why:?}"));
         }
-        // Not the thief who is putting his money away.
+        // Not the thief who is putting his money away, nor someone held at gunpoint or threatened.
         let busy = self.theft.as_ref().and_then(Theft::pocketing);
-        if let Some(i) = self.street_npcs.iter().position(|n| busy != Some(n.ped)) {
+        if let Some(i) = self
+            .street_npcs
+            .iter()
+            .position(|n| busy != Some(n.ped) && !rt.is_ped_intimidated(n.ped) && !n.alarm.threatens())
+        {
             self.walk_off(rt, i, player_pos);
         }
     }
@@ -1156,22 +1309,34 @@ impl ModState {
 
     /// She leaves her spot on foot and becomes an ordinary pedestrian.
     fn walk_off(&mut self, rt: &NativeRuntime, i: usize, player_pos: Vec3) {
-        let npc = self.street_npcs.remove(i);
+        let mut npc = self.street_npcs.remove(i);
         leave_spot(rt, &npc);
-        held::leave_pose(rt, npc.ped, npc.waiting_scenario, player_pos);
+        let props = npc.phone_call.take_props();
+        if props.iter().any(|p| p.is_valid()) {
+            held::answer_call_with_saved(rt, &mut self.held, npc.ped, npc.waiting_scenario, player_pos, props);
+            if !rt.is_ped_in_scenario(npc.ped) {
+                rt.put_ped_phone_away(npc.ped);
+            }
+        } else {
+            held::leave_pose(rt, npc.ped, npc.waiting_scenario, player_pos);
+        }
+        self.dialogues.stop_npc_line(npc.ped);
+        if self.duo_chat_pair.is_some_and(|(a, b, _)| a == npc.ped || b == npc.ped) {
+            self.duo_chat_pair = None;
+        }
         rt.task_wander_standard(npc.ped);
         let_go(rt, &mut self.released, &npc, false, player_pos);
     }
 
     fn tick_phone_calls(&mut self, rt: &NativeRuntime, dt: f32) {
         for npc in &mut self.street_npcs {
-            let keep_holding = self.dialogues.street_on_phone_call(npc.ped);
-            let interrupted = npc.returning_home
-                || !rt.does_entity_exist(npc.ped)
+            let interrupted = !rt.does_entity_exist(npc.ped)
                 || rt.is_entity_dead(npc.ped)
                 || rt.is_ped_fleeing(npc.ped)
-                || rt.is_ped_intimidated(npc.ped)
-                || npc.alarm.threatens();
+                || rt.is_ped_intimidated(npc.ped);
+            let keep_holding = !npc.returning_home
+                && !npc.alarm.threatens()
+                && self.dialogues.street_on_phone_call(npc.ped);
             held::tick_phone_call(rt, &mut npc.phone_call, npc.ped, keep_holding, interrupted, dt);
         }
     }
@@ -1184,10 +1349,18 @@ impl ModState {
             let keep = *left > 0.0
                 && self.engaged_npc.is_none()
                 && self.dialogues.is_talking()
+                && self.street_npcs.iter().any(|n| n.ped == *a)
+                && self.street_npcs.iter().any(|n| n.ped == *b)
                 && rt.does_entity_exist(*a)
                 && rt.does_entity_exist(*b)
                 && !rt.is_entity_dead(*a)
-                && !rt.is_entity_dead(*b);
+                && !rt.is_entity_dead(*b)
+                && !rt.is_ped_fleeing(*a)
+                && !rt.is_ped_fleeing(*b)
+                && !rt.is_ped_intimidated(*a)
+                && !rt.is_ped_intimidated(*b)
+                && !self.dialogues.in_danger(*a)
+                && !self.dialogues.in_danger(*b);
             if keep {
                 let (pa, pb) = (*a, *b);
                 rt.set_ped_can_head_ik(pa, true);
@@ -1326,15 +1499,18 @@ impl ModState {
 
     /// The one who comes when he calls: the closest to him, or to a front window of his car.
     fn find_closest_street_npc(&self, rt: &NativeRuntime, player_pos: Vec3, veh: Entity) -> Option<(usize, f32)> {
-        let mut from = vec![player_pos];
+        let mut from_buf = [player_pos, player_pos];
+        let mut from_len = 1usize;
         if veh.is_valid() && self.street_npcs.len() > 1 {
             let window = |side| rt.get_offset_from_entity_in_world_coords(veh, compute_window_door_offset(rt, veh, side));
             let windows = [npc_spawn::WindowSide::Left, npc_spawn::WindowSide::Right].map(window);
             // No answer: from him, as on foot.
             if windows.iter().all(|w| w.is_finite_valid() && w.dist(player_pos) < 6.0) {
-                from = windows.to_vec();
+                from_buf = windows;
+                from_len = 2;
             }
         }
+        let from = &from_buf[..from_len];
         let mut best: Option<(usize, f32)> = None;
         for (i, npc) in self.street_npcs.iter().enumerate() {
             if !npc.open_to_him() {
@@ -1426,6 +1602,14 @@ impl ModState {
             if rt.is_world_loading() {
                 self.window_shot.stop(rt, false);
                 self.prompts.clear(rt);
+                rt.clear_cabin_light();
+            } else if cfg.cabin_light_in_menu
+                && matches!(
+                    self.interaction.machine.phase,
+                    EncounterPhase::ServiceSelection | EncounterPhase::PostServiceChat
+                )
+            {
+                rt.draw_cabin_light_catchup(rt.frame_count());
             }
             return;
         }
@@ -1436,19 +1620,24 @@ impl ModState {
             if self.last_player_ped.is_valid() {
                 log_line(format_args!("player ped changed: tearing the encounter down"));
                 self.suspend(rt, player_ped);
+                self.loot = LootTracker::default();
             }
             self.recovery.release(rt);
+            self.loot_last_cash = None;
+            self.cached_is_lucia = None;
+            self.cached_player_head_bone = None;
             self.last_player_ped = player_ped;
         }
+        let dt = bootstrap::sanitize_frame_time(raw_dt);
         if !player_ped.is_valid() || !rt.does_entity_exist(player_ped) || rt.is_entity_dead(player_ped) {
             if !self.suspended {
                 self.last_word = self.ambush.last_word(rt, player_ped);
             }
             self.recovery.release(rt);
             self.suspend(rt, player_ped);
-            self.dialogues.finish_line(rt, rt.frame_time());
+            self.dialogues.finish_line(rt, dt);
             // Once everything is torn down, which cuts the voices.
-            if let Some(says) = self.last_word.as_mut().and_then(|w| w.tick(rt, rt.frame_time()))
+            if let Some(says) = self.last_word.as_mut().and_then(|w| w.tick(rt, dt))
                 && let Some(her) = self.last_word.take().map(|w| w.her()).filter(|_| says)
             {
                 self.dialogues.say(rt, &[Turn::Npc(her, DialogueMoment::AmbushWon, VoiceCue::PanicFlee)], &cfg, true);
@@ -1456,18 +1645,23 @@ impl ModState {
             return;
         }
 
-        let dt = rt.frame_time();
         self.post_pause_guard_secs = (self.post_pause_guard_secs - dt).max(0.0);
         self.loot.tick(rt);
         self.loot_retry_secs = (self.loot_retry_secs - dt).max(0.0);
+        let player_pos = rt.get_entity_coords(player_ped);
+        let player_in_any_veh = if self.street_npcs.is_empty() && self.engaged_npc.is_none() {
+            false
+        } else {
+            rt.is_ped_in_any_vehicle(player_ped)
+        };
         for n in self.street_npcs.iter_mut().chain(self.engaged_npc.iter_mut()) {
             n.refusal_cooldown = (n.refusal_cooldown - dt).max(0.0);
             n.offended_secs = (n.offended_secs - dt).max(0.0);
             n.post_return_cooldown = (n.post_return_cooldown - dt).max(0.0);
             n.stare_secs = (n.stare_secs - dt).max(0.0);
             n.waits_for_a_call = n.waits_for_a_call
-                && !(rt.is_ped_in_any_vehicle(player_ped)
-                    && rt.get_entity_coords(n.ped).dist(rt.get_entity_coords(player_ped)) > cfg.hail_distance + 2.0);
+                && !(player_in_any_veh
+                    && rt.get_entity_coords(n.ped).dist(player_pos) > cfg.hail_distance + 2.0);
         }
         self.recovery.tick_buff(rt, player_ped, dt);
         self.dialogues.tick(dt);
@@ -1484,14 +1678,20 @@ impl ModState {
         }
 
         let model_key = rt.get_entity_model_key(player_ped);
-        let is_lucia = detect_is_lucia(rt, player_ped, model_key);
+        let is_lucia = match self.cached_is_lucia {
+            Some((p, k, v)) if p == player_ped && k == model_key => v,
+            _ => {
+                let v = detect_is_lucia(rt, player_ped, model_key);
+                self.cached_is_lucia = Some((player_ped, model_key, v));
+                v
+            }
+        };
         self.is_lucia = is_lucia;
         let best = if cfg.client_memory { self.reputation.best_rank(is_lucia) } else { ClientRank::Stranger };
         self.recovery.sync_base_recharge(rt, player_ped, best.recharge_base());
         if cfg.client_memory {
             self.reputation.tick(is_lucia, dt);
         }
-        self.tick_loot_pickup(rt, player_ped);
         if model_key != 0 && model_key != self.last_player_model_key {
             self.last_player_model_key = model_key;
             log_line(format_args!(
@@ -1507,13 +1707,23 @@ impl ModState {
             self.suspend(rt, player_ped);
             return;
         }
+        self.tick_loot_pickup(rt, player_ped, dt);
 
         self.suspended = false;
 
-        let player_pos = rt.get_entity_coords(player_ped);
+        let pveh = rt.get_vehicle_ped_is_using(player_ped);
+        let in_veh = pveh.is_valid() && rt.does_entity_exist(pveh);
+        let pveh_model_key = if in_veh { rt.get_entity_model_key(pveh) } else { 0 };
         // Before any early return: a goodbye outlives the encounter that started it.
-        let listener = self.listener(rt, player_ped, player_pos, &cfg);
-        self.dialogues.tick_exchange(rt, player_ped, is_lucia, listener, &cfg, dt);
+        let voices_possible = self.dialogues.is_talking()
+            || !self.street_npcs.is_empty()
+            || self.engaged_npc.is_some()
+            || !self.released.is_empty()
+            || self.ambush.is_active();
+        if voices_possible {
+            let listener = self.listener_with(rt, player_ped, player_pos, pveh, pveh_model_key, &cfg);
+            self.dialogues.tick_exchange(rt, player_ped, is_lucia, listener, &cfg, dt);
+        }
 
         if !player_pos.is_finite_valid() {
             return;
@@ -1521,11 +1731,17 @@ impl ModState {
 
         // 1. Prune dead/distant ambient street NPCs, advance walk-home returns.
         self.prune_street_npcs(rt, player_pos, cfg.despawn_distance);
-        self.tick_street_dangers(rt, player_ped, player_pos, dt, &cfg);
+        let need_player_state = !self.street_npcs.is_empty() || !self.released.is_empty();
+        let player_state = if need_player_state {
+            PlayerState::read(rt, player_ped)
+        } else {
+            PlayerState::default()
+        };
+        self.tick_street_dangers_with(rt, player_state, player_pos, dt, &cfg);
         self.tick_street_closing(rt, player_pos, dt, &cfg);
         self.tick_parked_cars(rt, player_ped, player_pos, dt, &cfg);
         self.tick_returning_npcs(rt, player_pos, dt, cfg.debug_log);
-        self.tick_released(rt, player_ped, player_pos, dt, &cfg);
+        self.tick_released_with(rt, player_ped, player_state, player_pos, dt, &cfg);
         self.tick_wrongs(rt, player_ped);
         self.tick_theft(rt, player_pos, dt, &cfg);
         self.tick_phone_calls(rt, dt);
@@ -1536,24 +1752,25 @@ impl ModState {
         if let Some(spawned) = self.spawner.poll_pending(rt, &cfg) {
             self.street_npcs.push(spawned);
         }
-        let homes: Vec<Vec3> = self.street_npcs.iter().chain(&self.engaged_npc).map(|n| n.home_pos).collect();
-        self.spawner.give_back(rt, &homes);
+        let mut homes_buf = [Vec3::default(); MAX_STREET_NPCS + 1];
+        let mut homes_len = 0usize;
+        for n in self.street_npcs.iter().chain(&self.engaged_npc) {
+            if homes_len < homes_buf.len() {
+                homes_buf[homes_len] = n.home_pos;
+                homes_len += 1;
+            }
+        }
+        self.spawner.give_back(rt, &homes_buf[..homes_len]);
 
         // 3. When below MAX_STREET_NPCS (and not mid-service), populate sidewalks in the current zone.
         let total_managed = self.street_npcs.len() + usize::from(self.engaged_npc.is_some());
-        let pveh = rt.get_vehicle_ped_is_using(player_ped);
-        let in_veh = pveh.is_valid() && rt.does_entity_exist(pveh);
         let spawn_ok = {
             let (veh_tier, speed) = if in_veh {
-                (classify_vehicle_model(rt.get_entity_model_key(pveh)), rt.get_entity_speed(pveh))
+                (classify_vehicle_model(pveh_model_key), rt.get_entity_speed(pveh))
             } else {
                 (VehicleTier::Standard, rt.get_entity_speed(player_ped))
             };
             spawn_allowed_for_vehicle(in_veh, veh_tier, speed)
-        };
-        let first_here = |zone: &ZoneDef| {
-            nobody_in(zone, self.street_npcs.iter().chain(&self.engaged_npc))
-                && first_always_comes(rt.get_clock_hours(), rt.get_rain_level(), rt.get_prev_weather_hash(), &cfg)
         };
         // Whatever he does meanwhile.
         self.spawner.wait(dt);
@@ -1563,39 +1780,49 @@ impl ModState {
                 self.interaction.machine.phase,
                 EncounterPhase::Idle | EncounterPhase::WaitingForHail
             )
-            && in_active_zone(player_pos.x, player_pos.y, &cfg)
-            && self.spawner.is_ready(|| resolve_zone(player_pos.x, player_pos.y, &cfg).is_some_and(|z| first_here(&z)))
             && let Some(zone) = resolve_zone(player_pos.x, player_pos.y, &cfg)
         {
-            let first = first_here(&zone);
-            let hour = rt.get_clock_hours();
-            let rain = rt.get_rain_level();
-            let weather_hash = rt.get_prev_weather_hash();
-            let heading_rad = rt.get_entity_heading(player_ped);
-            let existing_positions = self.kept_apart(rt);
-            let mut used_scenarios: Vec<u32> = self
-                .street_npcs
-                .iter()
-                .map(|n| n.waiting_scenario)
-                .collect();
-            if let Some(ref eng) = self.engaged_npc {
-                used_scenarios.push(eng.waiting_scenario);
+            let mut env: Option<(u8, f32, u32)> = None;
+            let mut read_env = || *env.get_or_insert_with(|| (rt.get_clock_hours(), rt.get_rain_level(), rt.get_prev_weather_hash()));
+            let mut first_val: Option<bool> = None;
+            let mut is_first = || {
+                *first_val.get_or_insert_with(|| {
+                    if !nobody_in(&zone, self.street_npcs.iter().chain(&self.engaged_npc)) {
+                        return false;
+                    }
+                    let (h, r, w) = read_env();
+                    first_always_comes(h, r, w, &cfg)
+                })
+            };
+            if self.spawner.is_ready(&mut is_first) {
+                let first = is_first();
+                let (hour, rain, weather_hash) = read_env();
+                let heading_rad = rt.get_entity_heading(player_ped);
+                let existing_positions = self.kept_apart(rt);
+                let mut used_scenarios = [0u32; MAX_STREET_NPCS + 1];
+                let mut used_len = 0usize;
+                for n in self.street_npcs.iter().chain(&self.engaged_npc) {
+                    if used_len < used_scenarios.len() {
+                        used_scenarios[used_len] = n.waiting_scenario;
+                        used_len += 1;
+                    }
+                }
+                let _ = self.spawner.try_begin_spawn(
+                    rt,
+                    &zone,
+                    player_pos,
+                    heading_rad,
+                    if in_veh { pveh } else { Entity::NONE },
+                    &existing_positions,
+                    MAX_STREET_NPCS - total_managed,
+                    first,
+                    &used_scenarios[..used_len],
+                    hour,
+                    rain,
+                    weather_hash,
+                    &cfg,
+                );
             }
-            let _ = self.spawner.try_begin_spawn(
-                rt,
-                &zone,
-                player_pos,
-                heading_rad,
-                if in_veh { pveh } else { Entity::NONE },
-                &existing_positions,
-                MAX_STREET_NPCS - total_managed,
-                first,
-                &used_scenarios,
-                hour,
-                rain,
-                weather_hash,
-                &cfg,
-            );
         }
 
         // A mugger comes for the parked car. Ticked before any return: he may outlive the encounter.
@@ -1604,6 +1831,22 @@ impl ModState {
             self.ambush.tick(rt, player_ped, self.interaction.player_veh, self.interaction.machine.phase, dt);
         if let Some(her) = with_them.filter(|_| self.ambush.her().is_none()) {
             self.dialogues.stop_npc_line(her);
+        }
+        // Keep dropped accomplices tracked in `released` so their pain/death cries still play (0 rep penalty: already settled).
+        for ped in self.ambush.drain_dropped_accomplices() {
+            if let Some(zone) = self.accomplice_zone.clone()
+                && !self.released.iter().any(|w| w.ped == ped)
+            {
+                self.released.push(Released {
+                    ped,
+                    zone,
+                    damage: DamageWatch::now(rt, ped),
+                    alarm: Alarm::default(),
+                });
+            }
+        }
+        if !self.ambush.is_active() && self.ambush.her().is_none() {
+            self.accomplice_zone = None;
         }
         self.relock_doors(rt, self.engaged_npc.is_some().then_some(self.interaction.player_veh));
         if let Some((her, moment)) = self.ambush.her_line(rt, player_ped, self.dialogues.is_talking(), dt) {
@@ -1689,7 +1932,16 @@ impl ModState {
             snap.eligibility.armed_or_shooting = false;
             snap.intruder |= snap.veh_speed_mps > ACCOMPLICE_LEAVES_MPS;
             if self.ambush.is_active() && (!snap.player_in_same_veh || self.ambush.takes_the_wheel()) && snap.npc_alive {
-                self.engaged_npc = None;
+                if let Some(active) = self.engaged_npc.take() {
+                    self.settled_with(active.ped);
+                    self.accomplice_zone = Some(active.zone.clone());
+                    let spent = self.interaction.machine.total_cash_spent_session;
+                    if spent > 0 {
+                        let base = loot_base_from_roll(self.next_rand(), cfg.loot_base_cash_min, cfg.loot_base_cash_max);
+                        // Thief flag = true so recovering paid money from an ambush accomplice incurs no reputation penalty.
+                        self.loot.register(active.ped, &active.zone.name, spent, base, true);
+                    }
+                }
                 self.anim.stop_sequence(rt, player_ped, target_ped);
                 self.dialogues.stop_external_voice();
                 self.teardown_engaged(rt, player_ped, false, false);
@@ -1747,9 +1999,9 @@ impl ModState {
         if phase_now == EncounterPhase::FleeingAbort && !self.ambush.is_accomplice() {
             self.dialogues.frighten(target_ped);
         }
-        // Light / medium bump with her on board (not while she keeps quiet): `bump` lines.
+        // Light / medium bump while moving (never while parked & hit from outside, nor mid-service): shock/curse lines.
         let hushed = snap.police_nearby || snap.player_ducking;
-        if snap.light_impact && in_car_now && !hushed {
+        if snap.light_impact && in_car_now && !hushed && !snap.was_parked && phase_now != EncounterPhase::InService {
             self.dialogues.say(
                 rt,
                 &[
@@ -1772,10 +2024,24 @@ impl ModState {
                 self.ambush.plan(delay, roll, target_ped, accomplice);
             }
         }
-        // Police tension halfway to the wanted level: she takes fright once per build-up.
-        let tension = self.interaction.machine.police_tension.max(self.interaction.machine.witness_alert);
-        if tension >= POLICE_TENSION_WARN_LEVEL && !self.police_tension_warned {
-            self.police_tension_warned = true;
+        // Police patrol tension / witness alert halfway to the wanted level: warn once per build-up independently.
+        let patrol_t = self.interaction.machine.police_tension;
+        let witness_t = self.interaction.machine.witness_alert;
+        if patrol_t <= 0.0 {
+            self.patrol_tension_warned = false;
+        }
+        if witness_t <= 0.0 {
+            self.witness_alert_warned = false;
+        }
+        let patrol_warn = patrol_t >= POLICE_TENSION_WARN_LEVEL && !self.patrol_tension_warned;
+        let witness_warn = witness_t >= POLICE_TENSION_WARN_LEVEL && !self.witness_alert_warned;
+        if patrol_warn || witness_warn {
+            if patrol_warn {
+                self.patrol_tension_warned = true;
+            }
+            if witness_warn {
+                self.witness_alert_warned = true;
+            }
             self.dialogues.say(
                 rt,
                 &[
@@ -1785,8 +2051,6 @@ impl ModState {
                 &cfg,
                 true,
             );
-        } else if tension <= 0.0 {
-            self.police_tension_warned = false;
         }
         // No payment with a patrol around: she says why once, and not again as the tension grows.
         if phase_now == EncounterPhase::ServiceSelection
@@ -1794,7 +2058,7 @@ impl ModState {
             && cfg.police_mode != config::PoliceMode::Off
             && self.dialogues.take_police_warning()
         {
-            self.police_tension_warned = true;
+            self.patrol_tension_warned = true;
             let her = Turn::Npc(target_ped, DialogueMoment::InCarPoliceNearby, VoiceCue::InCarPoliceWarn);
             self.dialogues.say(rt, &[her], &cfg, true);
         }
@@ -1812,7 +2076,10 @@ impl ModState {
             self.offer_due = true;
         }
 
-        if offer_now(&mut self.offer_due, phase_now, snap.veh_speed_mps, self.dialogues.is_talking()) {
+        let offer_blocked = (snap.police_nearby && cfg.police_mode != config::PoliceMode::Off)
+            || snap.player_ducking
+            || snap.attacked;
+        if offer_now(&mut self.offer_due, phase_now, snap.veh_speed_mps, self.dialogues.is_talking(), offer_blocked) {
             let moment = if self.interaction.machine.services_completed_count == 0 {
                 DialogueMoment::InCarSecludedReady
             } else {
@@ -1829,13 +2096,21 @@ impl ModState {
         self.dialogues.set_vehicle_tier(self.interaction.veh_tier);
 
         // 1. The waiting NPC: callouts to a slow car, phone call, reactions to the player.
-        let hail_unanswered =
-            triggers.hail_pressed && matches!(cmd, MachineCommand::None) && !self.interaction.machine.remembers_hail() && !snap.had_enough;
+        let hail_unanswered = triggers.hail_pressed
+            && matches!(cmd, MachineCommand::None)
+            && !self.interaction.machine.remembers_hail()
+            && !snap.had_enough
+            && !snap.mugged;
         let roll = self.next_rand_unit();
         if phase_now == EncounterPhase::WaitingForHail
             && matches!(cmd, MachineCommand::None)
             && let Some(npc) = candidate_street_idx.and_then(|i| self.street_npcs.get_mut(i))
         {
+            let eff_phone = if npc.returning_home || (!rt.is_ped_in_scenario(npc.ped) && npc.phone_call == held::PhoneCall::None) {
+                crate::npc_spawn::PhonePose::None
+            } else {
+                phone_pose(npc.waiting_scenario)
+            };
             let scene = StreetScene {
                 ped: npc_ped,
                 dist: snap.dist_player_npc,
@@ -1850,7 +2125,7 @@ impl ModState {
                     rt.get_entity_speed(player_ped)
                 },
                 unanswered_hail: hail_unanswered && snap.player_drives && snap.dist_player_npc <= cfg.hail_distance,
-                phone: phone_pose(npc.waiting_scenario),
+                phone: eff_phone,
                 refuses: would_refuse(&snap, &zone, &cfg),
                 cold: snap.offended || snap.blacklisted,
                 roll,
@@ -1871,7 +2146,18 @@ impl ModState {
                     let her_hdg = rt.get_entity_heading(npc.ped);
                     if should_turn_to_speaker(her_hdg, her_pos, player_pos, npc.waiting_scenario) {
                         if rt.is_ped_in_scenario(npc.ped) {
-                            held::leave_pose(rt, npc.ped, npc.waiting_scenario, player_pos);
+                            if held::holds(npc.waiting_scenario) {
+                                held::answer_call_with_saved(
+                                    rt,
+                                    &mut self.held,
+                                    npc.ped,
+                                    npc.waiting_scenario,
+                                    player_pos,
+                                    npc.phone_call.take_props(),
+                                );
+                            } else {
+                                held::leave_pose(rt, npc.ped, npc.waiting_scenario, player_pos);
+                            }
                         }
                         rt.task_turn_ped_to_face_entity(npc.ped, player_ped, 3500);
                     }
@@ -1885,14 +2171,6 @@ impl ModState {
                 }
                 _ => {}
             }
-        } else if phase_now == EncounterPhase::ApproachingVehicle
-            && hail_unanswered
-            && self.dialogues.insistent_hail()
-        {
-            self.dialogues.trigger(
-                rt, npc_ped, DialogueMoment::PlayerInsistent, VoiceCue::RefusalAnnoyed,
-                zone.tier, lang, &cfg, false,
-            );
         }
 
         // 2. In-car chatter while driving around looking for a discreet spot.
@@ -1918,6 +2196,9 @@ impl ModState {
                         "NPC refused hail: {reason:?} (cooldown={:.1}s)",
                         snap.npc_refusal_cooldown
                     ));
+                }
+                if self.dialogues.street_on_phone_call(npc_ped) {
+                    self.dialogues.leave_street();
                 }
                 self.dialogues.trigger(
                     rt,
@@ -1956,14 +2237,14 @@ impl ModState {
                 self.interaction.active_window_side = side;
                 // From here on the encounter decides what she does.
                 rt.set_blocking_non_temp_events(npc_ped, true);
-                let pose = if let Some(eng) = self.engaged_npc.as_mut() {
-                    eng.phone_call = held::PhoneCall::None;
-                    eng.waiting_scenario
+                let (pose, saved_props) = if let Some(eng) = self.engaged_npc.as_mut() {
+                    (eng.waiting_scenario, eng.phone_call.take_props())
                 } else {
-                    0
+                    (0, [Entity::NONE; 2])
                 };
                 self.duo_chat_pair = None;
-                held::answer_call(rt, &mut self.held, npc_ped, pose, player_pos);
+                self.dialogues.embolden(npc_ped);
+                held::answer_call_with_saved(rt, &mut self.held, npc_ped, pose, player_pos, saved_props);
                 self.dialogues.leave_street();
                 self.dialogues.stop_npc_line(npc_ped);
                 self.dialogues.say(
@@ -2036,7 +2317,8 @@ impl ModState {
                 // her way): she goes back without a word.
                 let approach_timed_out = prev_phase == EncounterPhase::ApproachingVehicle
                     && snap.veh_speed_mps <= 3.5
-                    && snap.dist_player_npc <= 28.0;
+                    && snap.dist_player_npc <= 28.0
+                    && snap.eligibility.passenger_seat_free;
                 if let Some(moment) = walking_away_line(prev_phase, snap.eligibility.in_vehicle, triggers.cancel_pressed, approach_timed_out) {
                     let her = Turn::Npc(npc_ped, moment, VoiceCue::DeclineWalkAway);
                     if moment == DialogueMoment::PlayerDeclined && triggers.cancel_pressed {
@@ -2046,7 +2328,10 @@ impl ModState {
                     }
                 }
                 if let Some(her) = &mut self.engaged_npc {
-                    her.waits_for_a_call = snap.player_in_same_veh && (triggers.cancel_pressed || prev_phase == EncounterPhase::LeaningOnCar);
+                    her.waits_for_a_call = snap.player_in_same_veh
+                        && (triggers.cancel_pressed
+                            || matches!(prev_phase, EncounterPhase::LeaningOnCar | EncounterPhase::BoardingVehicle)
+                            || approach_timed_out);
                 }
                 self.return_engaged_to_street(rt, &cfg, triggers.cancel_pressed, player_pos);
                 self.interaction.player_veh = Entity::NONE;
@@ -2150,7 +2435,9 @@ impl ModState {
                             &cfg,
                             true,
                         );
-                        if !self.anim.scene_active() {
+                        if self.interaction.affordable_mask() == 0 {
+                            self.interaction.machine.exit_no_funds();
+                        } else if !self.anim.scene_active() {
                             rt.task_turn_ped_to_face_entity(npc_ped, player_ped, 1500);
                         }
                     }
@@ -2175,7 +2462,13 @@ impl ModState {
                     if let Some(her) = self.engaged_npc.as_mut().filter(|_| enough) {
                         her.had_enough_of = Some(is_lucia);
                     }
-                    let bye = if enough { DialogueMoment::HadEnough } else { DialogueMoment::PostServiceGoodbye };
+                    let bye = if enough {
+                        DialogueMoment::HadEnough
+                    } else if self.dialogues.finished_vocal_played() {
+                        DialogueMoment::ServedGoodbye
+                    } else {
+                        DialogueMoment::PostServiceGoodbye
+                    };
                     (Some(bye), VoiceCue::Goodbye)
                 } else {
                     (None, VoiceCue::InCarAgree)
@@ -2183,9 +2476,9 @@ impl ModState {
                 if let Some(moment) = moment {
                     let her = Turn::Npc(npc_ped, moment, cue);
                     if final_round {
-                        self.dialogues.say(rt, &[her, Turn::Player(PlayerLine::Goodbye)], &cfg, true);
+                        self.dialogues.say_after_exit(rt, &[her, Turn::Player(PlayerLine::Goodbye)], &cfg);
                     } else {
-                        self.dialogues.say(rt, &[her], &cfg, true);
+                        self.dialogues.say_after_exit(rt, &[her], &cfg);
                     }
                 }
             }
@@ -2193,12 +2486,10 @@ impl ModState {
                 self.dialogues.say(rt, &chat_reply_turns(npc_ped, tone), &cfg, true);
             }
             MachineCommand::Farewell => {
-                let her = Turn::Npc(npc_ped, DialogueMoment::PostChatFarewell, VoiceCue::Goodbye);
-                // After a dry remark he does not add a friendly goodbye.
-                if self.interaction.machine.post_chat_reply == Some(ChatTone::Sympathy) {
+                // After sarcasm her reply already closed the exchange: no friendly goodbye on top.
+                if self.interaction.machine.post_chat_reply != Some(ChatTone::Sarcasm) {
+                    let her = Turn::Npc(npc_ped, DialogueMoment::PostChatFarewell, VoiceCue::Goodbye);
                     self.dialogues.say(rt, &[her, Turn::Player(PlayerLine::Goodbye)], &cfg, true);
-                } else {
-                    self.dialogues.say(rt, &[her], &cfg, true);
                 }
             }
             MachineCommand::GiveUp(reason) => {
@@ -2223,9 +2514,15 @@ impl ModState {
                 let her = Turn::Npc(npc_ped, moment, cue);
                 if kind == WarnKind::RecklessDriving {
                     self.dialogues.say(rt, &[her, Turn::Player(PlayerLine::CalmDown)], &cfg, true);
+                } else if kind == WarnKind::ShockingScene {
+                    if !self.dialogues.is_quiet() {
+                        // Do not burn the one-shot remark when someone else holds the floor.
+                        self.interaction.machine.has_warned_shocking_scene = false;
+                    } else {
+                        self.dialogues.say(rt, &[her], &cfg, false);
+                    }
                 } else {
-                    // A remark waits for the line in progress to end.
-                    self.dialogues.say(rt, &[her], &cfg, kind != WarnKind::ShockingScene);
+                    self.dialogues.say(rt, &[her], &cfg, true);
                 }
             }
             MachineCommand::CancelCalmly => {
@@ -2300,11 +2597,19 @@ impl ModState {
                     moment
                 };
                 let her = Turn::Npc(npc_ped, moment, cue);
-                match abort_player_line(reason) {
-                    // An accomplice is not afraid.
-                    _ if self.ambush.is_accomplice() => {}
-                    Some(line) => self.dialogues.say(rt, &[her, Turn::Player(line)], &cfg, true),
-                    None => self.dialogues.say(rt, &[her], &cfg, true),
+                if self.ambush.is_accomplice() {
+                    if reason == AbortReason::Assaulted {
+                        self.dialogues.say(rt, &[her], &cfg, true);
+                    } else if reason != AbortReason::Intruder
+                        && let Some(line) = abort_player_line(reason)
+                    {
+                        self.dialogues.say(rt, &[Turn::Player(line)], &cfg, true);
+                    }
+                } else {
+                    match abort_player_line(reason) {
+                        Some(line) => self.dialogues.say(rt, &[her, Turn::Player(line)], &cfg, true),
+                        None => self.dialogues.say(rt, &[her], &cfg, true),
+                    }
                 }
             }
             MachineCommand::RaiseWantedByPolice => {
@@ -2313,18 +2618,18 @@ impl ModState {
                     self.interaction.machine.police_tension, self.interaction.machine.witness_alert
                 ));
                 self.roll_window_up_if_needed(rt);
-                self.anim.stop_sequence(rt, player_ped, npc_ped);
+                let no_act = self.interaction.machine.services_completed_count == 0;
+                if !snap.npc_alive
+                    || self.anim.scene_stage() == SceneStage::Outro
+                    || !self.anim.begin_outro(rt, player_ped, npc_ped, no_act, true)
+                {
+                    self.anim.stop_sequence(rt, player_ped, npc_ped);
+                }
                 rt.raise_player_wanted_level(player_ped, 1);
-                self.dialogues.trigger(
-                    rt,
-                    npc_ped,
-                    DialogueMoment::EmergencyPoliceReport,
-                    VoiceCue::PanicFlee,
-                    zone.tier,
-                    lang,
-                    &cfg,
-                    true,
-                );
+                if !self.ambush.is_accomplice() {
+                    let her = Turn::Npc(npc_ped, DialogueMoment::EmergencyPoliceReport, VoiceCue::PanicFlee);
+                    self.dialogues.say(rt, &[her, Turn::Player(PlayerLine::Danger)], &cfg, true);
+                }
             }
             MachineCommand::FinishCleanly => {
                 // A dead NPC must not keep talking (her goodbye / panic line is cut).
@@ -2335,6 +2640,7 @@ impl ModState {
                 if snap.npc_alive
                     && matches!(prev_phase, EncounterPhase::ExitingPostService | EncounterPhase::FleeingAbort)
                     && rt.is_ped_in_any_vehicle(npc_ped)
+                    && !(calm_exit && snap.veh_speed_mps > 3.5)
                 {
                     eject_if_door_blocked(rt, npc_ped, self.interaction.player_veh, player_ped, !calm_exit);
                 }
@@ -2412,14 +2718,12 @@ impl ModState {
                     self.lean_turn_target = None;
                 }
             }
-            rt.set_head_ik_target_entity(
-                npc_ped,
-                player_ped,
-                resolve_player_head_bone_idx(rt, player_ped),
-            );
+            let head_bone = self.player_head_bone_idx(rt, player_ped, model_key);
+            rt.set_head_ik_target_entity(npc_ped, player_ped, head_bone);
         } else if self.interaction.machine.phase == EncounterPhase::WaitingForHail
             && npc_ped.is_valid()
             && snap.npc_alive
+            && !self.duo_chat_pair.is_some_and(|(a, b, _)| a == npc_ped || b == npc_ped)
             && looks_at_player(
                 snap.eligibility.in_vehicle,
                 snap.dist_player_npc,
@@ -2428,11 +2732,8 @@ impl ModState {
         {
             // Track the approaching driver or passer-by before she moves.
             rt.set_ped_can_head_ik(npc_ped, true);
-            rt.set_head_ik_target_entity(
-                npc_ped,
-                player_ped,
-                resolve_player_head_bone_idx(rt, player_ped),
-            );
+            let head_bone = self.player_head_bone_idx(rt, player_ped, model_key);
+            rt.set_head_ik_target_entity(npc_ped, player_ped, head_bone);
         }
 
         // Per-frame updates during active InService (animations + recovery + alternating moans)
@@ -2590,6 +2891,16 @@ impl ModState {
                 rt.disable_control_action(h);
             }
         }
+        // Keep our interactive menu buttons enabled and exclusive over competing world prompts (e.g. gas stations).
+        if matches!(
+            prompt_group,
+            PromptGroup::LeaningAtWindow | PromptGroup::ServiceMenu | PromptGroup::PostServiceChat
+        ) {
+            for &h in self.prompts.enabled_actions() {
+                rt.enable_control_action(h);
+                rt.set_input_exclusive(h);
+            }
+        }
 
         // Menus and service: block configured game controls, never conflicting with active prompts.
         if !under_attack
@@ -2612,8 +2923,29 @@ impl ModState {
         }
     }
 
+    /// Cached `SKEL_Head` bone index for `player_ped` (constant for a given ped + model).
+    fn player_head_bone_idx(&mut self, rt: &NativeRuntime, player_ped: Entity, model_key: u64) -> i32 {
+        if let Some((p, k, idx)) = self.cached_player_head_bone
+            && p == player_ped
+            && k == model_key
+        {
+            return idx;
+        }
+        let idx = resolve_player_head_bone_idx(rt, player_ped);
+        self.cached_player_head_bone = Some((player_ped, model_key, idx));
+        idx
+    }
+
     /// Where the voices are heard from this frame: the camera on screen, and who sits in a closed car.
-    fn listener(&mut self, rt: &NativeRuntime, player_ped: Entity, player_pos: Vec3, cfg: &config::Config) -> Listener {
+    fn listener_with(
+        &mut self,
+        rt: &NativeRuntime,
+        player_ped: Entity,
+        player_pos: Vec3,
+        pveh: Entity,
+        pveh_model_key: u64,
+        cfg: &config::Config,
+    ) -> Listener {
         let cam = rt.get_gameplay_cam_coord();
         let (pos, (right, forward)) = if let Some(view) = self.window_shot.view() {
             view
@@ -2628,19 +2960,29 @@ impl ModState {
         };
         // Her scene attaches her to the car and drops her seat flag.
         let scene = self.anim.is_scene_attached();
-        let veh = if self.interaction.machine.phase.is_in_car() {
-            self.interaction.player_veh
+        let (veh, veh_model_key) = if self.interaction.machine.phase.is_in_car() {
+            let v = self.interaction.player_veh;
+            let k = if v == pveh { pveh_model_key } else if v.is_valid() { rt.get_entity_model_key(v) } else { 0 };
+            (v, k)
         } else {
-            rt.get_vehicle_ped_is_using(player_ped)
+            (pveh, pveh_model_key)
         };
-        let in_car = veh.is_valid()
+        let cam_dist = pos.dist(player_pos);
+        let in_car = cfg.muffle_when_exterior
+            && cam_dist > EXTERIOR_CAM_DIST_M
+            && veh.is_valid()
             && (scene || rt.is_ped_in_vehicle(player_ped, veh))
-            && classify_vehicle_model(rt.get_entity_model_key(veh)) != VehicleTier::Rejected;
-        let window_open = self.rolled_down_window.is_some()
+            && classify_vehicle_model(veh_model_key) != VehicleTier::Rejected;
+        let window_open = !in_car
+            || self.rolled_down_window.is_some()
             || (0..=1).any(|w| rt.is_vehicle_window_intact(veh, w) == Some(false));
         let muffled =
-            is_cabin_muffled(cfg.muffle_when_exterior, in_car, pos.dist(player_pos), window_open);
-        let her = self.engaged_npc.as_ref().map(|n| n.ped).filter(|&ped| scene || rt.is_ped_in_vehicle(ped, veh));
+            is_cabin_muffled(cfg.muffle_when_exterior, in_car, cam_dist, window_open);
+        let her = if muffled {
+            self.engaged_npc.as_ref().map(|n| n.ped).filter(|&ped| scene || rt.is_ped_in_vehicle(ped, veh))
+        } else {
+            None
+        };
         Listener {
             pos,
             right,

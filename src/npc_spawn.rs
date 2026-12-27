@@ -490,10 +490,11 @@ const ZONES_FOR_TWO: [&str; 4] = ["Stockyard", "Jack of Hearts", "NINE1NINE & Th
 /// One appearance in this many is of two women, when the places around allow it.
 const FOR_TWO_IN: u64 = 4;
 
-/// The woman a second one joins: her place, model and district.
+/// The woman a second one joins: her place, an already-validated partner spot, model, and district.
 #[derive(Clone)]
 struct Mate {
     spot: Spot,
+    partner: Option<Spot>,
     model_key: u64,
     zone: Arc<ZoneDef>,
 }
@@ -514,17 +515,29 @@ struct Hunt {
 impl Hunt {
     /// One frame of it: up to `GROUNDS_A_FRAME` places on the ground (`edge`), the rays of one (`check`). `true`: it is over.
     fn look(&mut self, edge: impl Fn(&Spot) -> Option<f32>, check: impl Fn(&Spot) -> Result<(), spots::SpotReject>) -> bool {
-        for s in self.left.by_ref().take(GROUNDS_A_FRAME) {
-            let Some(edge) = edge(&s) else { continue };
-            let s = Spot { edge, ..s };
-            if self.mate.as_ref().is_some_and(|m| !spots::side_by_side(&m.spot, &s)) {
+        let mut probed = 0usize;
+        while let Some(s) = self.left.next() {
+            // Cheap spatial pre-filter before running ~100 ground probes in `edge(&s)`.
+            if let Some(m) = self.mate.as_ref()
+                && (!spots::TOGETHER_M.contains(&m.spot.pos.dist_2d(s.pos))
+                    || (m.spot.pos.z - s.pos.z).abs() > 1.5)
+            {
                 continue;
             }
-            match check(&s) {
-                Ok(()) => self.good.push(s),
-                Err(e) => self.no.push(e),
+            probed += 1;
+            if let Some(edge_m) = edge(&s) {
+                let s = Spot { edge: edge_m, ..s };
+                if self.mate.as_ref().is_none_or(|m| spots::side_by_side(&m.spot, &s)) {
+                    match check(&s) {
+                        Ok(()) => self.good.push(s),
+                        Err(e) => self.no.push(e),
+                    }
+                    break;
+                }
             }
-            break;
+            if probed >= GROUNDS_A_FRAME {
+                break;
+            }
         }
         self.left.len() == 0 || self.good.len() + self.no.len() >= spots::RAY_TRIES
     }
@@ -550,9 +563,10 @@ fn may_be_two(zone: &ZoneDef, room: usize, roll: u64) -> bool {
     room >= 2 && ZONES_FOR_TWO.contains(&zone.name.as_str()) && roll.is_multiple_of(FOR_TWO_IN)
 }
 
-/// The first of `good` with another one beside it.
-fn place_for_two(good: &[Spot]) -> Option<Spot> {
-    good.iter().find(|a| good.iter().any(|b| spots::side_by_side(a, b))).copied()
+/// The first pair of `good` spots that stand side by side.
+fn place_pair_for_two(good: &[Spot]) -> Option<(Spot, Spot)> {
+    good.iter()
+        .find_map(|&a| good.iter().find(|&&b| spots::side_by_side(&a, &b)).map(|&b| (a, b)))
 }
 
 /// Another model than hers: another outfit too.
@@ -747,6 +761,28 @@ impl ActiveStreetNpc {
 const FOOT_POLICE_SPAWN_RADIUS_M: f32 = 25.0;
 /// After this many visible candidate points in a row, spawn anyway (no infinite deferral).
 const MAX_VISIBLE_SPAWN_RETRIES: u8 = 3;
+/// Maximum extra lead distance (m) added ahead while driving so async streaming finishes before arrival.
+const SPEED_LEAD_MAX_M: f32 = 35.0;
+/// Streaming lead time (s) multiplied by vehicle speed.
+const SPEED_LEAD_SECS: f32 = 1.5;
+
+/// While streaming asynchronously, the player may have driven right up to her point.
+/// Never reveal her visibly on screen inside `min_dist`.
+pub fn reveal_too_close(visible: Option<bool>, dist_2d: f32, min_dist: f32, prefer_offscreen: bool) -> bool {
+    prefer_offscreen && visible == Some(true) && dist_2d.is_finite() && dist_2d < min_dist
+}
+
+/// Minimum spawn distance (m), pushed farther ahead while driving so the ped finishes streaming
+/// before the player reaches her block.
+pub fn effective_spawn_min_dist(spawn_distance_min: f32, despawn_distance: f32, speed_mps: f32) -> f32 {
+    let lead = if speed_mps > AHEAD_ONLY_MPS {
+        (speed_mps * SPEED_LEAD_SECS).min(SPEED_LEAD_MAX_M)
+    } else {
+        0.0
+    };
+    let cap = (despawn_distance * 0.85 - 20.0).max(spawn_distance_min);
+    (spawn_distance_min + lead).min(cap)
+}
 
 /// Pure spawn-site gate (B5): `Err(cooldown)` when the spawn must be deferred.
 pub fn spawn_site_gate(
@@ -814,7 +850,7 @@ impl NpcSpawner {
         Self {
             tls: TlsScriptLocator::default(),
             pending: None,
-            cooldown_secs: 6.0,
+            cooldown_secs: 0.0,
             rhythm_secs: 0.0,
             rng_state: launch_seed(),
             pin_verified: None,
@@ -1004,6 +1040,27 @@ impl NpcSpawner {
                 self.set_cooldown(3.0);
                 None
             }
+            Ok(ped) if {
+                let him = rt.player_ped_id();
+                let dist = if him.is_valid() {
+                    p.spawn_pos.dist_2d(rt.get_entity_coords(him))
+                } else {
+                    f32::INFINITY
+                };
+                let vis = if cfg.prefer_offscreen_spawn && dist < cfg.spawn_distance_min * 0.85 {
+                    rt.is_sphere_visible(Vec3::new(p.spawn_pos.x, p.spawn_pos.y, p.spawn_pos.z + 1.0), 1.5)
+                } else {
+                    None
+                };
+                reveal_too_close(vis, dist, cfg.spawn_distance_min * 0.85, cfg.prefer_offscreen_spawn)
+            } => {
+                if cfg.debug_log {
+                    log_line(format_args!("spawn dropped: player reached her spot while streaming"));
+                }
+                rt.delete_ped(ped);
+                self.set_cooldown(1.0);
+                None
+            }
             Ok(ped) => {
                 rt.set_entity_visible(ped, true);
                 rt.silence_game_voice(ped);
@@ -1109,11 +1166,14 @@ impl NpcSpawner {
         // On the move, only what lies ahead (headings are radians).
         let speed = if player_veh.is_valid() { rt.get_entity_speed(player_veh) } else { 0.0 };
         let (fx, fy) = (-player_heading_rad.sin(), player_heading_rad.cos());
-        // Street NPCs stay spread along the block.
+        // Street NPCs stay spread along the block and spawn ahead of fast traffic before arrival.
+        // Relax `min_dist` slightly for the partner of a duo so closing distance during async streaming does not break pairs.
+        let base_min_dist = effective_spawn_min_dist(cfg.spawn_distance_min, cfg.despawn_distance, speed);
+        let min_dist = if mate.is_some() { (base_min_dist - 25.0).max(12.0) } else { base_min_dist };
         let in_reach = |p: Vec3| {
             let ahead = (p.x - player_pos.x) * fx + (p.y - player_pos.y) * fy;
-            p.dist_2d(player_pos) >= cfg.spawn_distance_min
-                && (speed <= AHEAD_ONLY_MPS || ahead >= 0.0)
+            p.dist_2d(player_pos) >= min_dist
+                && (mate.is_some() || speed <= AHEAD_ONLY_MPS || ahead >= 0.0)
                 && far_from_the_others(existing_positions, p, mate.as_ref())
         };
         let Some(mut hunt) = hunt else {
@@ -1139,12 +1199,49 @@ impl NpcSpawner {
                 return false;
             }
             let farthest = cfg.despawn_distance * 0.85;
-            let mut people: Vec<Vec3> = scan_nearby_peds(base, player_pos, farthest + 5.0, usize::MAX).into_iter().map(|w| w.pos).collect();
+            // Fast path for a duo's partner: reuse the already-validated partner spot when still free.
+            if let Some(m) = mate.as_ref()
+                && let Some(partner) = m.partner
+                && in_reach(partner.pos)
+            {
+                let mut near_people: Vec<Vec3> = scan_nearby_peds(base, partner.pos, 4.0, usize::MAX)
+                    .into_iter()
+                    .map(|w| w.pos)
+                    .collect();
+                if !player_veh.is_valid() {
+                    near_people.push(player_pos);
+                }
+                if !someone_at(&near_people, partner.pos, |w| rides(rt, w))
+                    && spots::check(rt, &partner).is_ok()
+                {
+                    let worst = begun.elapsed();
+                    self.hunt = Some(Hunt {
+                        mate,
+                        left: Vec::new().into_iter(),
+                        good: vec![partner],
+                        no: Vec::new(),
+                        why: "cached partner spot".to_string(),
+                        last: Instant::now(),
+                        worst,
+                    });
+                    return false;
+                }
+            }
+            let (search_center, search_r) = match mate.as_ref() {
+                Some(m) => (m.spot.pos, *spots::TOGETHER_M.end() + 1.0),
+                None => (player_pos, farthest),
+            };
+            let mut people: Vec<Vec3> = scan_nearby_peds(base, search_center, search_r + 5.0, usize::MAX).into_iter().map(|w| w.pos).collect();
             if !player_veh.is_valid() {
                 people.push(player_pos);
             }
-            let (mut found, why) = spots::around(rt, player_pos, farthest, |p| {
+            let (mut found, why) = spots::around(rt, search_center, search_r, |p| {
                 // A place taken by a passer-by is only passed over this time.
+                if let Some(m) = mate.as_ref()
+                    && (!spots::TOGETHER_M.contains(&m.spot.pos.dist_2d(p)) || (m.spot.pos.z - p.z).abs() > 1.5)
+                {
+                    return None;
+                }
                 if !in_reach(p) || someone_at(&people, p, |w| rides(rt, w)) || rt.is_point_on_road(p, player_veh) {
                     return None;
                 }
@@ -1170,17 +1267,18 @@ impl NpcSpawner {
         let is_visible = |p: Vec3| rt.is_sphere_visible(Vec3::new(p.x, p.y, p.z + 1.0), 1.0) == Some(true);
         good.sort_by(|a, b| spots::by_choice(a, b, |s| s.pos.dist_2d(player_pos) > cfg.spawn_distance_max));
         let hidden = |s: &&Spot| !cfg.prefer_offscreen_spawn || !is_visible(s.pos);
-        let for_two = if mate.is_none() && may_be_two(zone, room, self.next_rand()) {
+        let for_two = if mate.is_none() && may_be_two(zone, room, self.next_rand()) && !good.is_empty() {
             // The ini's distances come first for them too.
             let far = |s: &Spot| s.pos.dist_2d(player_pos) > cfg.spawn_distance_max;
-            place_for_two(&good.iter().filter(hidden).filter(|s| far(s) == far(&good[0])).copied().collect::<Vec<_>>())
+            let band: Vec<Spot> = good.iter().filter(hidden).filter(|s| far(s) == far(&good[0])).copied().collect();
+            place_pair_for_two(&band)
         } else {
             None
         };
         if cfg.debug_log && (mate.is_some() || for_two.is_some()) {
             log_line(format_args!("two together: second={} good={} ({why}), by the road: {no:?}", mate.is_some(), good.len()));
         }
-        let Some(spot) = for_two.or(good.iter().find(hidden).or(good.first()).copied()) else {
+        let Some(spot) = for_two.map(|(a, _)| a).or(good.iter().find(hidden).or(good.first()).copied()) else {
             if cfg.debug_log {
                 log_line(format_args!("spawn deferred: no good spot ({why}), by the road: {no:?}"));
             }
@@ -1281,7 +1379,7 @@ impl NpcSpawner {
             heading,
             waiting_scenario,
         });
-        self.mate = for_two.map(|spot| Mate { spot, model_key, zone });
+        self.mate = for_two.map(|(spot, partner)| Mate { spot, partner: Some(partner), model_key, zone });
         // The second one comes as soon as the first is there.
         self.cooldown_secs = 0.0;
         self.rhythm_secs = if self.mate.is_some() { 0.0 } else { (cfg.spawn_interval_secs * 0.65).max(5.0) };
@@ -1290,13 +1388,23 @@ impl NpcSpawner {
 
     /// Reopens to passers-by the points whose woman is gone for good (`homes`: the points still held).
     pub fn give_back(&mut self, rt: &NativeRuntime, homes: &[Vec3]) {
-        if self.pending.is_some() {
+        if self.pending.is_some() || self.taken.is_empty() {
             return;
         }
-        let all = self.taken.clone();
-        self.taken.retain(|&(id, at)| {
-            // Of two who wait together, each holds the closest one.
-            let held = homes.iter().any(|h| h.dist_2d(at) < 3.0 && all.iter().all(|o| h.dist_2d(at) <= h.dist_2d(o.1)));
+        // Compute kept flags without allocating a `Vec` clone on every tick.
+        let mut keep = [false; 32];
+        let n = self.taken.len().min(keep.len());
+        for i in 0..n {
+            let at = self.taken[i].1;
+            keep[i] = homes.iter().any(|h| {
+                let d = h.dist_2d(at);
+                d < 3.0 && self.taken[..n].iter().all(|o| d <= h.dist_2d(o.1))
+            });
+        }
+        let mut idx = 0usize;
+        self.taken.retain(|&(id, _)| {
+            let held = if idx < n { keep[idx] } else { false };
+            idx += 1;
             if !held {
                 spots::set_open(rt, id, true);
             }

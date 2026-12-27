@@ -3,9 +3,11 @@
 //! Core GTA-style street encounter state machine, verified 64-bit vehicle classifier,
 //! seclusion evaluator, police realism tension system, and AI safety aborts.
 
+use std::cell::RefCell;
+
 use crate::bootstrap::{
     Entity, LocalInputTracker, NativeRuntime, Vec3,
-    scan_nearby_peds_matching, scan_nearby_vehicles, scan_nearby_vehicles_matching,
+    scan_nearby_peds_with_models, scan_nearby_vehicles_with_models,
 };
 use crate::config::{Config, PoliceMode};
 use crate::economy::{
@@ -841,6 +843,13 @@ impl EncounterMachine {
         MachineCommand::GiveUp(reason)
     }
 
+    /// Exits cleanly after `PaymentOutcome::InsufficientFunds` already played `InCarNoFunds`,
+    /// avoiding a duplicate `GiveUp(NoFunds)` line on the next frame.
+    pub fn exit_no_funds(&mut self) {
+        self.enter(EncounterPhase::ExitingPostService);
+        self.parting = Parting::Cold;
+    }
+
     fn flee(&mut self, reason: AbortReason) -> MachineCommand {
         self.enter(EncounterPhase::FleeingAbort);
         self.walks_away = matches!(reason, AbortReason::PlayerArmed | AbortReason::PlayerInCombat);
@@ -908,7 +917,8 @@ impl EncounterMachine {
                 if matches!(
                     self.phase,
                     EncounterPhase::ApproachingVehicle | EncounterPhase::LeaningOnCar
-                ) {
+                ) || (self.phase == EncounterPhase::BoardingVehicle && !snap.npc_in_player_veh)
+                {
                     self.enter(EncounterPhase::WaitingForHail);
                     self.auto_approach_cooldown = 6.0;
                     return MachineCommand::ReturnToStreet;
@@ -917,7 +927,10 @@ impl EncounterMachine {
                 if !snap.mugged
                     && matches!(
                         self.phase,
-                        EncounterPhase::SeekingSeclusion | EncounterPhase::ServiceSelection | EncounterPhase::PostServiceChat
+                        EncounterPhase::BoardingVehicle
+                            | EncounterPhase::SeekingSeclusion
+                            | EncounterPhase::ServiceSelection
+                            | EncounterPhase::PostServiceChat
                     )
                 {
                     self.enter(EncounterPhase::ExitingPostService);
@@ -950,6 +963,7 @@ impl EncounterMachine {
                 self.npc_out_of_vehicle_secs += snap.dt;
                 if self.npc_out_of_vehicle_secs > NPC_OUT_GRACE_SECS {
                     self.npc_out_of_vehicle_secs = 0.0;
+                    self.parting = Parting::WalkedOff;
                     self.enter(EncounterPhase::ExitingPostService);
                     self.exit_leave_issued = true; // already outside
                     return MachineCommand::CancelCalmly;
@@ -972,8 +986,9 @@ impl EncounterMachine {
             }
         }
 
-        // Realistic police patrol tension during exposed encounters
+        // Realistic police patrol tension during exposed encounters (never while she is an accomplice).
         if cfg.police_mode == PoliceMode::Realistic
+            && !snap.accomplice
             && matches!(
                 self.phase,
                 EncounterPhase::ServiceSelection
@@ -998,6 +1013,7 @@ impl EncounterMachine {
         // Watched for too long during a service: a witness calls the police.
         if cfg.police_mode == PoliceMode::Realistic
             && cfg.witness_reports
+            && !snap.accomplice
             && self.phase == EncounterPhase::InService
             && snap.watched
         {
@@ -1028,8 +1044,14 @@ impl EncounterMachine {
                             return if snap.mugged || snap.npc_refusal_cooldown > 0.0 {
                                 MachineCommand::None
                             } else {
-                                let enough = snap.had_enough;
-                                MachineCommand::ShowRefusal(if enough { RefusalReason::HadEnough } else { RefusalReason::BadReputation })
+                                let reason = if snap.blacklisted {
+                                    RefusalReason::BadReputation
+                                } else if snap.had_enough {
+                                    RefusalReason::HadEnough
+                                } else {
+                                    RefusalReason::BadReputation
+                                };
+                                MachineCommand::ShowRefusal(reason)
                             };
                         }
                         Ok(()) => {
@@ -1172,7 +1194,10 @@ impl EncounterMachine {
                         return MachineCommand::None;
                     }
                     self.stop_dwell_secs += snap.dt;
-                    if self.stop_dwell_secs > 1.5 && !self.has_warned_bad_spot {
+                    if self.stop_dwell_secs > 1.5
+                        && !self.has_warned_bad_spot
+                        && snap.seclusion != SeclusionStatus::PoliceNearby
+                    {
                         self.has_warned_bad_spot = true;
                         return MachineCommand::Warn(WarnKind::BadSpot);
                     }
@@ -1200,7 +1225,12 @@ impl EncounterMachine {
                     self.enter(EncounterPhase::ExitingPostService);
                     return MachineCommand::CancelCalmly;
                 }
+                // With a patrol around she takes no money, and does not blame him for waiting or lack of cash.
+                let patrol = snap.police_nearby && cfg.police_mode != PoliceMode::Off;
                 if mask == 0 {
+                    if patrol {
+                        return MachineCommand::None;
+                    }
                     if self.state_elapsed >= NO_FUNDS_MENU_MAX_SECS
                         || (self.state_elapsed >= NO_FUNDS_MENU_SECS && !snap.dialogue_busy)
                     {
@@ -1208,8 +1238,6 @@ impl EncounterMachine {
                     }
                     return MachineCommand::None;
                 }
-                // With a patrol around she takes no money, and does not blame him for waiting.
-                let patrol = snap.police_nearby && cfg.police_mode != PoliceMode::Off;
                 if trig.quick_slot.is_some() {
                     self.menu_idle_secs = 0.0;
                     self.has_warned_menu_idle = false;
@@ -1279,12 +1307,13 @@ impl EncounterMachine {
                     // Mocked, she leaves all the same.
                     if self.post_chat_reply == Some(ChatTone::Sarcasm) {
                         self.enter(EncounterPhase::ExitingPostService);
+                        self.left_rolling = snap.veh_speed_mps > RACES_OFF_MPS;
                         return MachineCommand::Farewell;
                     }
                     self.enter(EncounterPhase::SeekingSeclusion);
                     return MachineCommand::None;
                 }
-                if snap.attacked && self.post_chat_reply.is_none() {
+                if snap.attacked {
                     self.state_elapsed -= snap.dt;
                     return MachineCommand::None;
                 }
@@ -1397,7 +1426,7 @@ impl EncounterMachine {
                 if !self.exit_leave_issued {
                     self.exit_leave_issued = true;
                     if snap.npc_in_player_veh {
-                        return MachineCommand::LeaveVehicle { flee: true };
+                        return MachineCommand::LeaveVehicle { flee: !self.walks_away };
                     }
                 }
                 if !self.flee_issued && !snap.npc_in_player_veh {
@@ -1498,11 +1527,34 @@ pub fn compute_adaptive_door_offset_for_side(
     Vec3::new(side.sign_x() * abs_x, y, 0.0)
 }
 
+thread_local! {
+    /// Small cache for static vehicle window offsets `(base, veh, side) -> Vec3` (live game only).
+    static WINDOW_OFFSET_CACHE: RefCell<[(usize, Entity, WindowSide, Vec3); 4]> = const {
+        RefCell::new([
+            (0, Entity::NONE, WindowSide::Right, Vec3::new(0.0, 0.0, 0.0)),
+            (0, Entity::NONE, WindowSide::Right, Vec3::new(0.0, 0.0, 0.0)),
+            (0, Entity::NONE, WindowSide::Right, Vec3::new(0.0, 0.0, 0.0)),
+            (0, Entity::NONE, WindowSide::Right, Vec3::new(0.0, 0.0, 0.0)),
+        ])
+    };
+}
+
 /// Queries live vehicle dimensions + front window/seat/door bones (`window_lf`/`window_rf`
 /// first, verified on `buffalo6.zft`) to place the NPC flush against the chosen front window.
 pub fn compute_window_door_offset(rt: &NativeRuntime, veh: Entity, side: WindowSide) -> Vec3 {
     if !veh.is_valid() || !rt.does_entity_exist(veh) {
         return Vec3::new(side.sign_x() * PASSENGER_DOOR_OFFSET.x, PASSENGER_DOOR_OFFSET.y, 0.0);
+    }
+    let base = rt.base();
+    if base != 0 {
+        if let Some(hit) = WINDOW_OFFSET_CACHE.with(|c| {
+            c.borrow()
+                .iter()
+                .find(|&&(b, v, s, _)| b == base && v == veh && s == side)
+                .map(|&(_, _, _, off)| off)
+        }) {
+            return hit;
+        }
     }
     let model = rt.get_entity_model_key(veh);
     let Some((_, max_d)) = rt.get_model_dimensions(model) else {
@@ -1527,7 +1579,15 @@ pub fn compute_window_door_offset(rt: &NativeRuntime, veh: Entity, side: WindowS
             }
         }
     }
-    compute_adaptive_door_offset_for_side(side, max_d.x, max_d.z, bone_y)
+    let out = compute_adaptive_door_offset_for_side(side, max_d.x, max_d.z, bone_y);
+    if base != 0 {
+        WINDOW_OFFSET_CACHE.with(|c| {
+            let mut arr = c.borrow_mut();
+            arr.rotate_right(1);
+            arr[0] = (base, veh, side, out);
+        });
+    }
+    out
 }
 
 /// Evaluates left vs right front window positions against NPC distance, road surface, and nearby
@@ -1802,18 +1862,31 @@ impl InteractionController {
         } else {
             (veh, looked_into)
         };
+        // Query passenger seats `0..seat_count` once and reuse across `npc_in_player_veh`,
+        // `rear_seats_occupied`, and `intruder` checks (zero heap allocation).
+        let seat_count = if looked_into { max_pass.clamp(0, 6) as usize } else { 0 };
+        let mut seat_peds = [Entity::NONE; 6];
+        for seat in 0..seat_count {
+            seat_peds[seat] = rt.get_ped_in_vehicle_seat(veh, seat as i32);
+        }
+        let her_seat0 = if her_veh == veh && seat_count > 0 {
+            seat_peds[0]
+        } else if there {
+            rt.get_ped_in_vehicle_seat(her_veh, 0)
+        } else {
+            Entity::NONE
+        };
         let npc_in_player_veh = npc_alive
             && there
             && (rt.is_ped_sitting_in_vehicle(npc_ped, her_veh)
                 || rt.is_ped_in_vehicle(npc_ped, her_veh)
-                || rt.get_ped_in_vehicle_seat(her_veh, 0) == npc_ped);
+                || her_seat0 == npc_ped);
         // Require player to actually be the driver (`-1`) so riding as a passenger with Lucia/AI
         // does not trigger encounters.
         let player_is_driver = looked_into && rt.get_ped_in_vehicle_seat(veh, -1) == player_ped;
         // Rear seats (`1..max_pass.min(6)`): checking `get_ped_in_vehicle_seat` avoids false
         // rejections on 2-door vehicles where `GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS` reports 6.
-        let rear_seats_occupied = looked_into
-            && (1..max_pass.min(6)).any(|seat| rt.get_ped_in_vehicle_seat(veh, seat).is_valid());
+        let rear_seats_occupied = seat_count > 1 && seat_peds[1..seat_count].iter().any(|p| p.is_valid());
         let front_seat_free = looked_into
             && max_pass >= 1
             && (rt.is_vehicle_seat_free(veh, 0) || npc_in_player_veh);
@@ -1843,7 +1916,8 @@ impl InteractionController {
             };
         let wanted_level = if probe { rt.get_player_wanted_level(player_ped) } else { 0 };
         let in_combat = probe && rt.is_ped_in_combat(player_ped);
-        let armed_or_shooting = probe && (rt.is_ped_shooting(player_ped) || rt.is_ped_armed(player_ped));
+        let player_shooting = probe && rt.is_ped_shooting(player_ped);
+        let armed_or_shooting = probe && (player_shooting || rt.is_ped_armed(player_ped));
 
         // Evacuation: only for the car she rides in / leans on (never the hail phase).
         let hazard_phase = !matches!(phase, EncounterPhase::Idle | EncounterPhase::WaitingForHail);
@@ -1860,10 +1934,15 @@ impl InteractionController {
         }
         let intruder = hazard_phase && player_in_same_veh && {
             let companion = rt.get_secondary_player_ped();
-            let others: Vec<(i32, Entity)> = (0..max_pass.min(6))
-                .map(|seat| (seat, rt.get_ped_in_vehicle_seat(veh, seat)))
-                .filter(|&(_, p)| p.is_valid() && p != player_ped && p != npc_ped && p != companion)
-                .collect();
+            let mut others = [(0i32, Entity::NONE); 6];
+            let mut others_len = 0usize;
+            for (seat, &p) in seat_peds[..seat_count].iter().enumerate() {
+                if p.is_valid() && p != player_ped && p != npc_ped && p != companion {
+                    others[others_len] = (seat as i32, p);
+                    others_len += 1;
+                }
+            }
+            let others = &others[..others_len];
             let baseline = if in_car {
                 Some(self.cabin_baseline.get_or_insert_with(|| {
                     others.iter().filter(|&&(s, _)| s > 0).map(|&(_, p)| p).collect()
@@ -1887,9 +1966,10 @@ impl InteractionController {
         ) {
             self.world_scan_timer -= dt;
             self.police_hold = (self.police_hold - dt).max(0.0);
-            if self.world_scan_timer <= 0.0 {
+            let scan_veh = if veh.is_valid() { veh } else { her_veh };
+            if self.world_scan_timer <= 0.0 && scan_veh.is_valid() {
                 self.world_scan_timer = 0.45;
-                let scan = self.scan_spot(rt, player_pos, npc_pos, veh, cfg);
+                let scan = self.scan_spot(rt, player_pos, npc_pos, scan_veh, cfg);
                 self.apply_scan(scan, cfg);
             }
             (self.cached_seclusion, self.cached_police_nearby)
@@ -1909,7 +1989,7 @@ impl InteractionController {
         let mut gunfire_or_explosion = if phase == EncounterPhase::InService {
             // Poll every frame during `InService` so instantaneous explosions are never missed.
             self.poll_gunfire(rt, player_pos);
-            shots_close = rt.is_ped_shooting(player_ped);
+            shots_close = player_shooting;
             shots_close || self.cached_gunfire
         } else if phase != EncounterPhase::Idle && phase != EncounterPhase::WaitingForHail {
             self.gunfire_timer -= dt;
@@ -1917,7 +1997,7 @@ impl InteractionController {
                 self.gunfire_timer = 0.20;
                 self.poll_gunfire(rt, player_pos);
             }
-            shots_close = rt.is_ped_shooting(player_ped);
+            shots_close = player_shooting;
             shots_close || self.cached_gunfire
         } else {
             self.gunfire_timer = 0.0;
@@ -1926,9 +2006,18 @@ impl InteractionController {
         };
 
         // Scripted scenes (ambush, animal, wreck, ...) have no dedicated signal: `.ini` shocking
-        // event types around the car, polled with the gunfire cadence (5 Hz).
-        let shocking_event = if hazard_phase && !cfg.shocking_event_types.is_empty() {
-            if self.gunfire_timer >= 0.199 || phase == EncounterPhase::InService {
+        // event types around the car, polled at 5 Hz only in phases that consume the warning.
+        let shocking_phase = !self.machine.has_warned_shocking_scene
+            && matches!(
+                phase,
+                EncounterPhase::ApproachingVehicle
+                    | EncounterPhase::LeaningOnCar
+                    | EncounterPhase::SeekingSeclusion
+                    | EncounterPhase::ServiceSelection
+                    | EncounterPhase::PostServiceChat
+            );
+        let shocking_event = if shocking_phase && !cfg.shocking_event_types.is_empty() {
+            if self.gunfire_timer >= 0.199 {
                 let hit = cfg.shocking_event_types.iter().copied().find(|&t| {
                     rt.is_shocking_event_in_sphere(t, player_pos, cfg.shocking_event_radius)
                 });
@@ -1943,8 +2032,14 @@ impl InteractionController {
             false
         };
 
-        // Animal attacks around the car: read-only pool pass by model key, 4 Hz.
-        let hostile_animal_near = if hazard_phase && cfg.hostile_animal_radius > 0.0 {
+        // Animal attacks around the car: only consumed while she is outside the car (4 Hz).
+        let animal_phase = matches!(
+            phase,
+            EncounterPhase::ApproachingVehicle
+                | EncounterPhase::LeaningOnCar
+                | EncounterPhase::BoardingVehicle
+        );
+        let hostile_animal_near = if animal_phase && cfg.hostile_animal_radius > 0.0 {
             self.animal_scan_timer -= dt;
             if self.animal_scan_timer <= 0.0 {
                 self.animal_scan_timer = 0.25;
@@ -2129,51 +2224,73 @@ impl InteractionController {
             !cfg.los_checks || los.sees(rt, veh, veh_pos, p, eye, standoff)
         };
         let is_police_ped = |k: u64| is_police_ped(k, &cfg.police_ped_models);
-        let radius = if rt.is_vehicle_a_convertible(veh) { WITNESS_RADIUS_CONVERTIBLE_M } else { WITNESS_RADIUS_M };
-        // Exclude cataloged wildlife (`HOSTILE_ANIMAL_KEYS`) in the pool pass before the 16-ped cap,
-        // and require witnesses to face the car (same ±75° cone / ≤ 4 m rule as foot police).
-        let near_peds = scan_nearby_peds_matching(base, player_pos, radius, 16, &|k| !is_hostile_animal_model(k));
-        let mut witnesses = near_peds
-            .iter()
-            .filter(|p| p.pos.dist(player_pos) > 2.8 && p.pos.dist(npc_pos) > 2.5)
-            .filter(|p| {
-                rt.get_ground_z(Vec3::new(p.pos.x, p.pos.y, p.pos.z + 1.0))
-                    .is_none_or(|gz| !is_lying_ped(p.pos.z, gz))
-            })
-            .filter(|p| is_facing_ped(p.pos, p.forward, veh_pos) && sees(p.pos, 0.6, 0.8))
-            .count();
-
-        let police_cars = scan_nearby_vehicles_matching(
-            base,
-            player_pos,
-            cfg.police_alert_radius,
-            6,
-            &is_police_vehicle_model,
-        );
-        // Aimed above the roof, short of the body: the patrol car itself never blocks the trace.
-        let police_car = police_cars.iter().any(|v| sees(v.pos, 1.2, 3.0));
-        let police_ped_addr =
-            scan_nearby_peds_matching(base, player_pos, cfg.police_alert_radius.min(60.0), 16, &is_police_ped)
-                .iter()
-                .find(|p| is_facing_ped(p.pos, p.forward, veh_pos) && sees(p.pos, 0.6, 0.8))
-                .map(|p| p.addr);
+        let witness_r = if rt.is_vehicle_a_convertible(veh) { WITNESS_RADIUS_CONVERTIBLE_M } else { WITNESS_RADIUS_M };
+        let police_ped_r = cfg.police_alert_radius.min(60.0);
+        // Single ped-pool pass covering both civilian witnesses and foot police.
+        let all_peds = scan_nearby_peds_with_models(base, player_pos, witness_r.max(police_ped_r));
+        let witness_r2 = witness_r * witness_r;
+        let police_ped_r2 = police_ped_r * police_ped_r;
+        let standing = |pos: Vec3| {
+            rt.get_ground_z(Vec3::new(pos.x, pos.y, pos.z + 1.0))
+                .is_none_or(|gz| !is_lying_ped(pos.z, gz))
+        };
+        let mut witnesses = 0usize;
+        let mut civ_checked = 0usize;
+        let mut police_checked = 0usize;
+        let mut police_ped_addr: Option<usize> = None;
+        for &(p, model_key) in &all_peds {
+            let d2 = p.pos.dist_sq(player_pos);
+            if civ_checked < 16 && d2 <= witness_r2 && !is_hostile_animal_model(model_key) {
+                civ_checked += 1;
+                if p.pos.dist(player_pos) > 2.8
+                    && p.pos.dist(npc_pos) > 2.5
+                    && standing(p.pos)
+                    && is_facing_ped(p.pos, p.forward, veh_pos)
+                    && sees(p.pos, 0.6, 0.8)
+                {
+                    witnesses += 1;
+                }
+            }
+            if police_ped_addr.is_none() && police_checked < 16 && d2 <= police_ped_r2 && is_police_ped(model_key) {
+                police_checked += 1;
+                // Exclude dead / knocked-out officers on the ground just like civilian witnesses.
+                if standing(p.pos) && is_facing_ped(p.pos, p.forward, veh_pos) && sees(p.pos, 0.6, 0.8) {
+                    police_ped_addr = Some(p.addr);
+                }
+            }
+        }
         let police_on_foot = police_ped_addr.is_some();
-        witnesses += scan_nearby_vehicles_matching(
-            base,
-            player_pos,
-            cfg.traffic_scan_radius,
-            4,
-            &is_emergency_vehicle_model,
-        )
-        .iter()
-        .filter(|v| sees(v.pos, 1.2, 3.0))
-        .count();
 
-        let traffic: Vec<(usize, Vec3)> =
-            scan_nearby_vehicles(base, player_pos, cfg.traffic_scan_radius, 48)
-                .iter()
-                .map(|v| (v.addr, v.pos))
-                .collect();
+        // Single vehicle-pool pass covering police cars, emergency vehicles, and moving traffic.
+        let max_veh_r = cfg.police_alert_radius.max(cfg.traffic_scan_radius);
+        let all_vehs = scan_nearby_vehicles_with_models(base, player_pos, max_veh_r);
+        let police_car_r2 = cfg.police_alert_radius * cfg.police_alert_radius;
+        let traffic_r2 = cfg.traffic_scan_radius * cfg.traffic_scan_radius;
+        let mut police_car = false;
+        let mut police_cars_checked = 0usize;
+        let mut emg_checked = 0usize;
+        let mut traffic: Vec<(usize, Vec3)> = Vec::with_capacity(all_vehs.len().min(48));
+        for &(v, model_key) in &all_vehs {
+            let d2 = v.pos.dist_sq(player_pos);
+            if !police_car && police_cars_checked < 6 && d2 <= police_car_r2 && is_police_vehicle_model(model_key) {
+                police_cars_checked += 1;
+                // Aimed above the roof, short of the body: the patrol car itself never blocks the trace.
+                if sees(v.pos, 1.2, 3.0) {
+                    police_car = true;
+                }
+            }
+            if d2 <= traffic_r2 {
+                if emg_checked < 4 && is_emergency_vehicle_model(model_key) {
+                    emg_checked += 1;
+                    if sees(v.pos, 1.2, 3.0) {
+                        witnesses += 1;
+                    }
+                }
+                if traffic.len() < 48 {
+                    traffic.push((v.addr, v.pos));
+                }
+            }
+        }
         // 1.0 m in 0.45 s ~ 2.2 m/s: parked cars and the player's car do not count.
         let moving_traffic =
             count_moving_vehicles(&self.last_vehicle_positions, &traffic, player_pos, 1.0);
@@ -2191,8 +2308,8 @@ impl InteractionController {
         if cfg.debug_log && (scan.witnesses, scan.police_nearby) != self.last_scan_log {
             self.last_scan_log = (scan.witnesses, scan.police_nearby);
             crate::log_line(format_args!(
-                "spot scan: peds={} seen={} police_cars={} police_car_seen={police_car} police_on_foot_seen={police_on_foot} radius={radius:.0}",
-                near_peds.len(), scan.witnesses, police_cars.len()
+                "spot scan: peds={} seen={} police_cars={} police_car_seen={police_car} police_on_foot_seen={police_on_foot} radius={witness_r:.0}",
+                civ_checked, scan.witnesses, police_cars_checked
             ));
         }
         scan

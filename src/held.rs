@@ -48,11 +48,21 @@ pub enum PhoneCall {
     #[default]
     None,
     /// Leaving her waiting scenario first (`START_PED_PHONE` only took effect after exiting).
-    Starting { wait_secs: f32 },
+    Starting { wait_secs: f32, props: [Entity; 2] },
     /// Phone-call task active; keeps holding the phone until the call and its outro line finish.
-    Active,
+    Active { props: [Entity; 2] },
     /// `STOP_PED_PHONE` issued; waiting for the put-away gesture before her waiting pose resumes.
-    PuttingAway { secs: f32 },
+    PuttingAway { secs: f32, props: [Entity; 2] },
+}
+
+impl PhoneCall {
+    /// Extracts any scenario prop handles captured before exiting the waiting pose and resets to `None`.
+    pub fn take_props(&mut self) -> [Entity; 2] {
+        match std::mem::take(self) {
+            Self::None => [Entity::NONE; 2],
+            Self::Starting { props, .. } | Self::Active { props } | Self::PuttingAway { props, .. } => props,
+        }
+    }
 }
 
 /// Starts the phone-call animation for `ped` when she begins a phone conversation (`PhoneTalk`).
@@ -73,18 +83,20 @@ pub fn begin_phone_call(
     {
         return;
     }
+    // Capture prop handles before exiting the scenario (registers empty out once she leaves it).
+    let props = read(rt, ped);
     if rt.is_ped_in_scenario(ped) {
         leave_pose(rt, ped, scenario, player_pos);
-        *state = PhoneCall::Starting { wait_secs: 0.0 };
+        *state = PhoneCall::Starting { wait_secs: 0.0, props };
     } else {
         rt.start_ped_phone(ped, PHONE_CALL_MODE);
-        *state = PhoneCall::Active;
+        *state = PhoneCall::Active { props };
     }
 }
 
 /// Advances one waiting NPC's phone-call animation state machine.
 /// `keep_holding`: `true` while her conversation is still ongoing or her outro line is still playing.
-/// `interrupted`: `true` if she is returning home, dead, fleeing, intimidated or threatened (game takes over).
+/// `interrupted`: `true` if she is dead, fleeing, intimidated or gone (game takes over without `STOP_PED_PHONE`).
 pub fn tick_phone_call(
     rt: &NativeRuntime,
     state: &mut PhoneCall,
@@ -93,36 +105,54 @@ pub fn tick_phone_call(
     interrupted: bool,
     dt: f32,
 ) {
-    match state {
+    match *state {
         PhoneCall::None => {}
-        PhoneCall::Starting { wait_secs } => {
-            if interrupted || !keep_holding {
+        PhoneCall::Starting { mut wait_secs, props } => {
+            if interrupted {
                 *state = PhoneCall::None;
+            } else if !keep_holding {
+                if !rt.is_ped_in_scenario(ped) {
+                    rt.put_ped_phone_away(ped);
+                    *state = PhoneCall::PuttingAway { secs: 0.0, props };
+                } else {
+                    wait_secs += dt;
+                    if wait_secs >= PHONE_EXIT_TIMEOUT_SECS {
+                        remove(rt, ped, &props);
+                        *state = PhoneCall::None;
+                    } else {
+                        *state = PhoneCall::Starting { wait_secs, props };
+                    }
+                }
             } else if !rt.is_ped_in_scenario(ped) {
                 rt.start_ped_phone(ped, PHONE_CALL_MODE);
-                *state = PhoneCall::Active;
+                *state = PhoneCall::Active { props };
             } else {
-                *wait_secs += dt;
-                if *wait_secs >= PHONE_EXIT_TIMEOUT_SECS {
+                wait_secs += dt;
+                if wait_secs >= PHONE_EXIT_TIMEOUT_SECS {
                     *state = PhoneCall::None;
+                } else {
+                    *state = PhoneCall::Starting { wait_secs, props };
                 }
             }
         }
-        PhoneCall::Active => {
+        PhoneCall::Active { props } => {
             if interrupted {
                 *state = PhoneCall::None;
             } else if !keep_holding {
                 rt.put_ped_phone_away(ped);
-                *state = PhoneCall::PuttingAway { secs: 0.0 };
+                *state = PhoneCall::PuttingAway { secs: 0.0, props };
             }
         }
-        PhoneCall::PuttingAway { secs } => {
+        PhoneCall::PuttingAway { mut secs, props } => {
             if interrupted {
                 *state = PhoneCall::None;
             } else {
-                *secs += dt;
-                if *secs >= PHONE_PUT_AWAY_SECS {
+                secs += dt;
+                if secs >= PHONE_PUT_AWAY_SECS {
+                    remove(rt, ped, &props);
                     *state = PhoneCall::None;
+                } else {
+                    *state = PhoneCall::PuttingAway { secs, props };
                 }
             }
         }
@@ -159,9 +189,20 @@ pub fn leave_pose(rt: &NativeRuntime, ped: Entity, scenario: u32, player_pos: Ve
     holds
 }
 
-/// The player calls her: same exit, then `tick` empties her hands on the way.
-pub fn answer_call(rt: &NativeRuntime, list: &mut Vec<Held>, ped: Entity, scenario: u32, player_pos: Vec3) {
-    let props = read(rt, ped);
+/// Same as [`answer_call`], inheriting prop handles captured earlier (e.g. before a `PhoneCall` exited her pose).
+pub fn answer_call_with_saved(
+    rt: &NativeRuntime,
+    list: &mut Vec<Held>,
+    ped: Entity,
+    scenario: u32,
+    player_pos: Vec3,
+    saved: [Entity; 2],
+) {
+    let live = read(rt, ped);
+    let props = [
+        if live[0].is_valid() { live[0] } else { saved[0] },
+        if live[1].is_valid() { live[1] } else { saved[1] },
+    ];
     if leave_pose(rt, ped, scenario, player_pos) {
         list.retain(|h| h.ped != ped);
         let phone = !matches!(scenario, SMOKE | BLUNT);
@@ -169,7 +210,7 @@ pub fn answer_call(rt: &NativeRuntime, list: &mut Vec<Held>, ped: Entity, scenar
     }
 }
 
-fn holds(scenario: u32) -> bool {
+pub fn holds(scenario: u32) -> bool {
     matches!(scenario, PHONE | SELFIE | DRINK_PHONE | SMOKE | BLUNT | LEAN_PHONE)
 }
 

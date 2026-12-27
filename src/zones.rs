@@ -128,12 +128,6 @@ const BUILTIN_ZONES: &[BuiltinZone] = &[
     BuiltinZone { name: "Capri",                      tier: ZoneTier::UpscaleVip,   x: -6920.0, y:   160.0, radius: 240.0, weight: 0.55, vip_only: true },
 ];
 
-/// `resolve_zone(..).is_some()` without building the zone (asked every frame).
-pub fn in_active_zone(x: f32, y: f32, cfg: &Config) -> bool {
-    cfg.custom_zones.iter().any(|z| z.contains(x, y))
-        || BUILTIN_ZONES.iter().any(|z| (x - z.x).powi(2) + (y - z.y).powi(2) <= z.radius * z.radius)
-}
-
 /// Resolves the active Leonida zone for world `(x, y)`.
 /// Custom `.ini` zones have priority over built-in districts; among overlapping matches,
 /// the closest zone center wins.
@@ -205,61 +199,61 @@ pub enum WeatherSeverity {
 /// Classifies weather severity from `GET_RAIN_LEVEL()` (`0.0..=1.0`) and
 /// verified `weather.xml` weather type hash.
 pub fn classify_weather(rain_level: f32, weather_hash: u32) -> WeatherSeverity {
-    const STORM_NAMES: &[&str] = &[
-        "AM_Thunder_Storm",
-        "AM_Thunder_Storm_Su",
-        "AM_Thunder_Storm_Au",
-        "AM_Thunder",
-        "AM_Thunder_Su",
-        "AM_Thunder_Au",
-        "AM_Thunder_Lightning",
-        "AM_Thunder_Lightning_Su",
-        "AM_Thunder_Lightning_Au",
-        "AM_Tropical_Storm",
-        "AM_Tropical_Storm_Su",
-        "AM_Tropical_Storm_Au",
-        "AM_Hurricane",
-        "AM_Hurricane_Au",
-        "THUNDER",
-        "THUNDERSTORM",
-        "HURRICANE",
+    const STORM_HASHES: [u32; 17] = [
+        joaat("AM_Thunder_Storm"),
+        joaat("AM_Thunder_Storm_Su"),
+        joaat("AM_Thunder_Storm_Au"),
+        joaat("AM_Thunder"),
+        joaat("AM_Thunder_Su"),
+        joaat("AM_Thunder_Au"),
+        joaat("AM_Thunder_Lightning"),
+        joaat("AM_Thunder_Lightning_Su"),
+        joaat("AM_Thunder_Lightning_Au"),
+        joaat("AM_Tropical_Storm"),
+        joaat("AM_Tropical_Storm_Su"),
+        joaat("AM_Tropical_Storm_Au"),
+        joaat("AM_Hurricane"),
+        joaat("AM_Hurricane_Au"),
+        joaat("THUNDER"),
+        joaat("THUNDERSTORM"),
+        joaat("HURRICANE"),
     ];
-    const HEAVY_RAIN_NAMES: &[&str] = &[
-        "AM_HeavyRain",
-        "AM_HeavyRain_Sp",
-        "AM_HeavyRain_Su",
-        "AM_HeavyRain_Au",
-        "AM_HeavyShowerA",
-        "AM_HeavyShowerB",
-        "AM_HeavyShowerA_Su",
-        "AM_HeavyShowerB_Su",
-        "AM_HeavyShowerA_Au",
-        "AM_HeavyShowerB_Au",
+    const HEAVY_RAIN_HASHES: [u32; 10] = [
+        joaat("AM_HeavyRain"),
+        joaat("AM_HeavyRain_Sp"),
+        joaat("AM_HeavyRain_Su"),
+        joaat("AM_HeavyRain_Au"),
+        joaat("AM_HeavyShowerA"),
+        joaat("AM_HeavyShowerB"),
+        joaat("AM_HeavyShowerA_Su"),
+        joaat("AM_HeavyShowerB_Su"),
+        joaat("AM_HeavyShowerA_Au"),
+        joaat("AM_HeavyShowerB_Au"),
     ];
-    const LIGHT_RAIN_NAMES: &[&str] = &[
-        "AM_Rain",
-        "AM_Rain_Sp",
-        "AM_Rain_Su",
-        "AM_Rain_Au",
-        "AM_Drizzle",
-        "AM_Drizzle_W",
-        "AM_Drizzle_Sp",
-        "AM_Drizzle_Su",
-        "AM_Drizzle_Au",
-        "AM_Shower",
-        "RAIN",
-        "DRIZZLE",
-        "SHOWER",
+    const LIGHT_RAIN_HASHES: [u32; 13] = [
+        joaat("AM_Rain"),
+        joaat("AM_Rain_Sp"),
+        joaat("AM_Rain_Su"),
+        joaat("AM_Rain_Au"),
+        joaat("AM_Drizzle"),
+        joaat("AM_Drizzle_W"),
+        joaat("AM_Drizzle_Sp"),
+        joaat("AM_Drizzle_Su"),
+        joaat("AM_Drizzle_Au"),
+        joaat("AM_Shower"),
+        joaat("RAIN"),
+        joaat("DRIZZLE"),
+        joaat("SHOWER"),
     ];
 
     if weather_hash != 0 {
-        if STORM_NAMES.iter().any(|n| joaat(n) == weather_hash) {
+        if STORM_HASHES.contains(&weather_hash) {
             return WeatherSeverity::Storm;
         }
-        if HEAVY_RAIN_NAMES.iter().any(|n| joaat(n) == weather_hash) {
+        if HEAVY_RAIN_HASHES.contains(&weather_hash) {
             return WeatherSeverity::HeavyRain;
         }
-        if LIGHT_RAIN_NAMES.iter().any(|n| joaat(n) == weather_hash) {
+        if LIGHT_RAIN_HASHES.contains(&weather_hash) {
             return if rain_level >= 0.65 {
                 WeatherSeverity::HeavyRain
             } else {
@@ -305,16 +299,20 @@ pub fn effective_spawn_factor(
     weather_hash: u32,
     cfg: &Config,
 ) -> f32 {
-    if !cfg.enabled
-        || cfg.spawn_chance_scale <= 0.0
-        || street_closed(hour, rain_level, weather_hash, cfg).is_some()
-    {
+    if !cfg.enabled || cfg.spawn_chance_scale <= 0.0 {
         return 0.0;
     }
     let in_night = is_hour_in_window(hour, cfg.active_start_hour, cfg.active_end_hour);
+    if !cfg.allow_daytime_spawns && !in_night {
+        return 0.0;
+    }
+    let severity = classify_weather(rain_level, weather_hash);
+    if cfg.storm_blocks_spawn && severity == WeatherSeverity::Storm {
+        return 0.0;
+    }
     let time_mult = if in_night { 1.0 } else { 0.25 };
 
-    let weather_mult = match classify_weather(rain_level, weather_hash) {
+    let weather_mult = match severity {
         WeatherSeverity::Dry => 1.0,
         WeatherSeverity::LightRain => (0.65 + 0.35 * cfg.rain_spawn_scale).clamp(0.0, 1.0),
         WeatherSeverity::HeavyRain => cfg.rain_spawn_scale.clamp(0.0, 1.0),

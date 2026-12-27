@@ -211,14 +211,18 @@ impl Clip {
 
     fn restore(&self, t: &Table) {
         if self.is_there(t) {
-            let own: Vec<u8> = self.own.iter().map(|b| b ^ MASK).collect();
+            let mut own: Vec<u8> = self.own.iter().map(|b| b ^ MASK).collect();
             poke(self.at, &own);
+            // Zero unmasked bytes before free so Windows LFH heap never retains a duplicate clip
+            // that would cause a subsequent `search()` to see `found.len() == 2` and give up.
+            own.fill(0);
+            std::hint::black_box(&own);
         }
     }
 }
 
-/// Every loaded copy of the clip.
-fn search(t: &Table) -> Vec<Clip> {
+/// Every loaded copy of the clip (cancellable via `cancel`).
+fn search(t: &Table, cancel: &std::sync::atomic::AtomicBool) -> Vec<Clip> {
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_READWRITE, VirtualQuery};
     const CHUNK: usize = 1 << 20;
     let mut buf = vec![0u8; CHUNK + HEAD];
@@ -227,14 +231,23 @@ fn search(t: &Table) -> Vec<Clip> {
     let mut found = Vec::new();
     let mut at = 0x1_0000usize;
     loop {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return Vec::new();
+        }
         let mut info = MEMORY_BASIC_INFORMATION::default();
         // SAFETY: `info` is writable; any address can be asked about.
         if unsafe { VirtualQuery(at as _, &raw mut info, size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
             return found;
         }
         let (base, end) = (info.BaseAddress as usize, info.BaseAddress as usize + info.RegionSize);
+        if end <= at {
+            return found;
+        }
         if info.State == MEM_COMMIT && info.Protect == PAGE_READWRITE && info.RegionSize > HEAD + t.len {
             for from in (base..end).step_by(CHUNK) {
+                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Vec::new();
+                }
                 let part = &mut buf[..(CHUNK + HEAD).min(end - from)];
                 if (from < mine + CHUNK + HEAD && mine < from + part.len()) || !peek(from, part) {
                     continue;
@@ -256,7 +269,7 @@ pub struct Lips {
     /// Read since: takes over once the clip has its own bytes back.
     next: Option<Option<std::sync::Arc<Table>>>,
     clip: Option<Clip>,
-    search: Option<Receiver<Vec<Clip>>>,
+    search: Option<(Receiver<Vec<Clip>>, std::sync::Arc<std::sync::atomic::AtomicBool>)>,
     retry_secs: f32,
     /// Searches in vain, in a row.
     misses: u32,
@@ -278,6 +291,12 @@ pub fn read(dir: &Path) -> Option<std::sync::Arc<Table>> {
 }
 
 impl Lips {
+    fn cancel_search(&mut self) {
+        if let Some((_, cancel)) = self.search.take() {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     /// Without a table the lips stay still.
     pub fn load(&mut self, table: Option<std::sync::Arc<Table>>) {
         self.next = Some(table);
@@ -290,7 +309,8 @@ impl Lips {
             && let Some(next) = self.next.take()
         {
             if !next.as_ref().zip(self.table.as_ref()).is_some_and(|(a, b)| a.same_clip(b)) {
-                (self.clip, self.search, self.retry_secs, self.misses) = (None, None, 0.0, 0);
+                self.cancel_search();
+                (self.clip, self.retry_secs, self.misses) = (None, 0.0, 0);
             }
             self.table = next;
             self.seen = 0;
@@ -314,11 +334,14 @@ impl Lips {
             if *at >= t.clip_secs - RELAY_SECS {
                 let at = *at;
                 self.long = None;
-                if let (Some(clip), Some(line)) = (&self.clip, t.curves_of(s))
-                    && clip.is_there(&t)
-                    && poke(clip.at, &t.clip_of(line, Some(at)))
-                {
-                    rt.call_void(native_id::PLAY_FACIAL_ANIM, &[s.ped.a, s.ped.b, u64::from(t.clip), u64::from(t.dict)]);
+                if let (Some(clip), Some(line)) = (&self.clip, t.curves_of(s)) {
+                    if clip.is_there(&t) && poke(clip.at, &t.clip_of(line, Some(at))) {
+                        rt.call_void(native_id::PLAY_FACIAL_ANIM, &[s.ped.a, s.ped.b, u64::from(t.clip), u64::from(t.dict)]);
+                    } else {
+                        log_line(format_args!("lips: the clip is gone during relay, looking for it again"));
+                        self.clip = None;
+                        self.cooling = None;
+                    }
                 }
             }
         }
@@ -358,7 +381,7 @@ impl Lips {
 
     /// In the background: the search takes some seconds.
     fn find(&mut self, rt: &NativeRuntime, t: &std::sync::Arc<Table>, dt: f32) {
-        if let Some(rx) = &self.search {
+        if let Some((rx, _)) = &self.search {
             let mut found = match rx.try_recv() {
                 Ok(found) => found,
                 Err(TryRecvError::Empty) => return,
@@ -394,20 +417,23 @@ impl Lips {
             return;
         }
         let (tx, rx) = channel();
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel_bg = cancel.clone();
         let t = t.clone();
         let started = std::thread::Builder::new().name("street_services_lips".into()).spawn(move || {
             use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_LOWEST};
             // SAFETY: pseudo-handle of this thread.
             unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST) };
-            let _ = tx.send(search(&t));
+            let _ = tx.send(search(&t, &cancel_bg));
         });
-        self.search = started.is_ok().then_some(rx);
+        self.search = started.is_ok().then_some((rx, cancel));
         self.retry_secs = RETRY_SECS;
     }
 }
 
 impl Drop for Lips {
     fn drop(&mut self) {
+        self.cancel_search();
         self.give_back();
     }
 }

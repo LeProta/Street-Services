@@ -11,7 +11,7 @@
 //! - `USE_REASON`:      `0x518E_5C1C` (inventory item consume reason)
 
 use crate::bootstrap::{
-    Entity, MIN_USER_ADDR, NativeRuntime, is_callable_fn, is_readable, native_id, read_mem,
+    Entity, MIN_USER_ADDR, NativeRuntime, Vec3, is_callable_fn, is_readable, native_id, read_mem,
 };
 use crate::dialogues::GameLang;
 use crate::vehicle_interaction::VehicleTier;
@@ -372,13 +372,21 @@ pub struct LootEntry {
     pub zone: String,
     /// She had stolen from him: he only takes his own back.
     pub thief: bool,
-    /// He has begun to search her body.
+    /// He has begun to search her body (or rob her under gunpoint).
     pub searched: bool,
+    /// `IS_ENTITY_FULLY_LOOTED` was seen `false` at least once (detects a live `false -> true` handover).
+    pub seen_unlooted: bool,
+    /// Grace window (s) after she was last intimidated (`IS_PED_INTIMIDATED`) within hold-up range.
+    pub threatened_secs: f32,
+    /// Her position when she was last intimidated (tracks cash dropped at her feet if she flees).
+    pub threatened_pos: Option<Vec3>,
+    /// Cash left to credit once a live hold-up triggered (after subtracting native pocket cash already given).
+    pub pending_credit: Option<i64>,
 }
 
 /// After she leaves, for as long as the game keeps her, the NPC carries
-/// the session's cash (+ a small random base), found by searching her body and credited to the wallet
-/// (nothing when the game's pay-in is not recognized: `SET_PED_MONEY` can crash the game).
+/// the session's cash (+ a small random base), found by searching her body or robbing her alive
+/// and credited to the wallet (nothing when the game's pay-in is not recognized: `SET_PED_MONEY` can crash the game).
 #[derive(Debug, Default)]
 pub struct LootTracker {
     entries: Vec<LootEntry>,
@@ -403,6 +411,10 @@ impl LootTracker {
             zone: zone.to_string(),
             thief,
             searched: false,
+            seen_unlooted: false,
+            threatened_secs: 0.0,
+            threatened_pos: None,
+            pending_credit: None,
         });
         cash
     }

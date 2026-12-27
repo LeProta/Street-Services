@@ -127,7 +127,7 @@ impl WindowShot {
         let to = rt.get_offset_from_entity_in_world_coords(veh, Vec3::new(side * 0.8, 0.2, 0.7));
         // Never in a slope, nor behind something that stands between the car and the camera.
         let ground = rt.get_ground_z(Vec3::new(from.x, from.y, from.z + 1.0));
-        if !from.is_finite_valid() || ground.is_some_and(|z| from.z - z < 0.5) {
+        if !from.is_finite_valid() || !to.is_finite_valid() || ground.is_some_and(|z| from.z - z < 0.5) {
             return;
         }
         los.calibrate(rt, veh, rt.get_entity_coords(veh));
@@ -140,7 +140,7 @@ impl WindowShot {
             native_id::CREATE_CAMERA_WITH_PARAMS,
             &[joaat("DEFAULT_SCRIPTED_CAMERA") as u64, p[0], p[1], r[0], r[1], Self::FOV.to_bits() as u64, 1, 2],
         );
-        if cam == 0 {
+        if cam <= 0 {
             return;
         }
         let units = cam_rot_units(rt, cam, self.rot_units(cfg), &mut self.probed_units);

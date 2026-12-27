@@ -183,41 +183,68 @@ fn gains_of(mix: Mix) -> Gains {
 
 /// Echo of a closed place: delay lines that feed each other. Level independent of the decay.
 struct Echo {
-    lines: [Vec<f32>; 8],
-    /// Next sample, common to all the lines.
-    pos: usize,
+    /// Single flat ring buffer backing all 8 delay lines (avoids 8 heap allocations + 16 modulos/sample).
+    buf: Vec<f32>,
+    offsets: [usize; 8],
+    lens: [usize; 8],
+    cursors: [usize; 8],
     feedback: [f32; 8],
+    last_decay: f32,
+    low_alpha: f32,
     level: f32,
     low: f32,
 }
 
 impl Echo {
     fn new(rate: u32) -> Self {
-        let lines = ECHO_DELAYS_MS.map(|ms| vec![0.0; (ms * rate as f32 / 1_000.0) as usize]);
-        Self { lines, pos: 0, feedback: [0.0; 8], level: 0.0, low: 0.0 }
+        let lens = ECHO_DELAYS_MS.map(|ms| ((ms * rate as f32 / 1_000.0) as usize).max(1));
+        let mut offsets = [0usize; 8];
+        let mut total = 0usize;
+        for i in 0..8 {
+            offsets[i] = total;
+            total += lens[i];
+        }
+        let low_alpha = 1.0 - (1.0 - ECHO_LOW_ALPHA).powf(48_000.0 / rate as f32);
+        Self {
+            buf: vec![0.0; total],
+            offsets,
+            lens,
+            cursors: [0; 8],
+            feedback: [0.0; 8],
+            last_decay: -1.0,
+            low_alpha,
+            level: 0.0,
+            low: 0.0,
+        }
     }
 
     fn set_decay(&mut self, secs: f32) {
+        let secs = if secs.is_finite() { secs.clamp(0.05, 4.0) } else { 0.55 };
+        if (secs - self.last_decay).abs() < 1e-4 {
+            return;
+        }
+        self.last_decay = secs;
         self.feedback = ECHO_DELAYS_MS.map(|ms| 10f32.powf(-3.0 * ms / 1_000.0 / secs));
         // Energy of the whole tail for one sample in: `kept / (1 - kept)`.
-        let kept = self.feedback.iter().map(|g| g * g).sum::<f32>() / 8.0;
+        let kept = (self.feedback.iter().map(|g| g * g).sum::<f32>() / 8.0).clamp(1e-6, 1.0 - 1e-6);
         self.level = ECHO_LEVEL * ((1.0 - kept) / kept).sqrt();
     }
 
     /// Left and right echo once `x` has come in.
     fn next(&mut self, x: f32) -> [f32; 2] {
-        self.low += ECHO_LOW_ALPHA * (x - self.low);
+        self.low += self.low_alpha * (x - self.low);
         let input = (ECHO_HIGHS * x + (1.0 - ECHO_HIGHS) * self.low) / 8f32.sqrt();
         let mut back = [0.0; 8];
-        for ((b, line), g) in back.iter_mut().zip(&self.lines).zip(self.feedback) {
-            *b = line[self.pos % line.len()] * g;
+        for i in 0..8 {
+            back[i] = self.buf[self.offsets[i] + self.cursors[i]] * self.feedback[i];
         }
         let mean = back.iter().sum::<f32>() / 4.0;
-        for (line, b) in self.lines.iter_mut().zip(back) {
-            let at = self.pos % line.len();
-            line[at] = input + b - mean;
+        for i in 0..8 {
+            let cur = self.cursors[i];
+            self.buf[self.offsets[i] + cur] = input + back[i] - mean;
+            let next = cur + 1;
+            self.cursors[i] = if next == self.lens[i] { 0 } else { next };
         }
-        self.pos += 1;
         // The two ears share half of what they hear.
         let both = back[0] - back[1] + back[2] - back[3] + back[4] - back[5];
         let one = back[6] - back[7];
@@ -251,6 +278,16 @@ impl Line {
             return None;
         }
         let pcm = buf[body..end].as_chunks::<2>().0.iter().copied().map(i16::from_le_bytes).collect();
+        let finite_or = |v: f32, fallback: f32| if v.is_finite() { v } else { fallback };
+        let clean = Mix {
+            gain: finite_or(mix.gain, 0.0).clamp(0.0, 1.0),
+            pan: finite_or(mix.pan, 0.0).clamp(-1.0, 1.0),
+            muffled: finite_or(mix.muffled, 0.0).clamp(0.0, 1.0),
+            air_m: finite_or(mix.air_m, 0.0).max(0.0),
+            wall: finite_or(mix.wall, 0.0).clamp(0.0, 1.0),
+            dim: finite_or(mix.dim, 1.0).clamp(0.0, 1.0),
+            echo_secs: if mix.echo_secs.is_finite() && mix.echo_secs > 0.0 { mix.echo_secs.clamp(0.05, 4.0) } else { 0.0 },
+        };
         let mut line = Self {
             pcm,
             channels: usize::from(channels),
@@ -259,12 +296,12 @@ impl Line {
             cabin: [0.0; 2],
             air: [0.0; 2],
             wall: [[0.0; 2]; 2],
-            cur: gains_of(mix),
-            now: mix,
-            echo_in: if mix.echo_secs > 0.0 { 1.0 } else { 0.0 },
+            cur: gains_of(clean),
+            now: clean,
+            echo_in: if clean.echo_secs > 0.0 { 1.0 } else { 0.0 },
             echo: None,
         };
-        line.cur = line.toward(mix);
+        line.cur = line.toward(clean);
         Some(line)
     }
 
@@ -282,14 +319,14 @@ impl Line {
     fn toward(&mut self, mix: Mix) -> Gains {
         let step = 1.0 / (TRANSITION_SECS * CHUNKS_PER_SEC as f32);
         let slide = |from: f32, to: f32| if to.is_finite() { from + (to - from).clamp(-step, step) } else { from };
-        let echoes = mix.echo_secs > 0.0;
+        let echoes = mix.echo_secs.is_finite() && mix.echo_secs > 0.0;
         self.echo_in = slide(self.echo_in, if echoes { 1.0 } else { 0.0 });
         self.now = Mix {
             muffled: slide(self.now.muffled, mix.muffled),
             wall: slide(self.now.wall, mix.wall),
             dim: slide(self.now.dim, mix.dim),
             // An echo that fades out keeps its decay.
-            echo_secs: if echoes { mix.echo_secs.min(4.0) } else if self.echo_in > 0.0 { self.now.echo_secs } else { 0.0 },
+            echo_secs: if echoes { mix.echo_secs.clamp(0.05, 4.0) } else if self.echo_in > 0.0 { self.now.echo_secs } else { 0.0 },
             ..mix
         };
         if self.now.echo_secs > 0.0 {
@@ -299,7 +336,7 @@ impl Line {
         }
         let g = gains_of(self.now);
         let at_rate = |alpha: f32| 1.0 - (1.0 - alpha).powf(48_000.0 / self.rate as f32);
-        Gains { air: at_rate(g.air), wall: at_rate(g.wall), echo: g.echo * self.echo_in, ..g }
+        Gains { cabin: at_rate(g.cabin), air: at_rate(g.air), wall: at_rate(g.wall), echo: g.echo * self.echo_in, ..g }
     }
 
     /// Fills `out` (interleaved stereo) with the next frames, gliding to `target`; past the end, the echo alone.
@@ -421,6 +458,9 @@ fn worker() -> Option<&'static Mutex<Sender<Request>>> {
 
 /// Wait between two looks at the output while a line plays.
 const POLL: Duration = Duration::from_millis(5);
+/// Keep an idle `WaveOut` open briefly between back-to-back dialogue lines, then close so newly
+/// plugged headsets are still picked up automatically.
+const IDLE_CLOSE: Duration = Duration::from_secs(6);
 /// A buffer lasts 20 ms: with none given back for this long, the device is gone.
 const STALL: Duration = Duration::from_secs(1);
 
@@ -429,12 +469,21 @@ fn run(rx: &Receiver<Request>) {
     // SAFETY: pseudo-handle of this thread. A late chunk is an audible gap.
     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
     let mut active: Option<Player> = None;
+    let mut idle_out: Option<(u32, WaveOut, Instant)> = None;
     let mut next: Option<PlayRequest> = None;
     loop {
-        let msg = if active.is_none() {
-            rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
-        } else {
+        let msg = if active.is_some() {
             rx.recv_timeout(POLL)
+        } else if let Some((_, _, since)) = &idle_out {
+            let left = IDLE_CLOSE.saturating_sub(since.elapsed());
+            if left.is_zero() {
+                idle_out = None;
+                rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
+            } else {
+                rx.recv_timeout(left)
+            }
+        } else {
+            rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
         };
         match msg {
             Ok(Request::Play(req)) => next = Some(req),
@@ -442,16 +491,34 @@ fn run(rx: &Receiver<Request>) {
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
         }
-        if active.as_mut().is_some_and(|p| !p.pump(next.is_some())) {
-            active = None;
+        if let Some(p) = active.as_mut()
+            && !p.pump(next.is_some())
+        {
+            if let Some(done) = active.take()
+                && done.out.is_idle()
+            {
+                idle_out = Some((done.line.rate, done.out, Instant::now()));
+            }
+        }
+        if active.is_none()
+            && idle_out.as_ref().is_some_and(|(_, _, since)| since.elapsed() >= IDLE_CLOSE)
+        {
+            idle_out = None;
         }
         // One line at a time: the current one has faded out first.
         if active.is_none()
             && let Some(req) = next.take()
         {
-            active = Player::start(&req);
-            if active.as_mut().is_some_and(|p| !p.pump(false)) {
-                active = None;
+            let reuse = idle_out.take();
+            active = Player::start(&req, reuse.map(|(r, o, _)| (r, o)));
+            if let Some(p) = active.as_mut()
+                && !p.pump(false)
+            {
+                if let Some(done) = active.take()
+                    && done.out.is_idle()
+                {
+                    idle_out = Some((done.line.rate, done.out, Instant::now()));
+                }
             }
         }
     }
@@ -470,7 +537,7 @@ struct Player {
 }
 
 impl Player {
-    fn start(req: &PlayRequest) -> Option<Self> {
+    fn start(req: &PlayRequest, reuse: Option<(u32, WaveOut)>) -> Option<Self> {
         if req.generation != GENERATION.load(Ordering::Acquire) {
             return None;
         }
@@ -481,7 +548,10 @@ impl Player {
             log_line(format_args!("voice: {} is not a PCM16 WAV, skipped", req.path.display()));
             return None;
         };
-        let out = WaveOut::open(line.rate)?;
+        let out = match reuse {
+            Some((rate, out)) if rate == line.rate => out,
+            _ => WaveOut::open(line.rate)?,
+        };
         Some(Self { line, mix: req.mix.clone(), generation: req.generation, out, ended: false, held: false, moved: Instant::now() })
     }
 
@@ -492,19 +562,29 @@ impl Player {
                 break;
             }
             let stopped = replaced || self.generation != GENERATION.load(Ordering::Acquire);
-            let target = match next_step(stopped, self.line.is_over(), self.held, self.mix.silent_for_ms()) {
+            let step = next_step(stopped, self.line.is_over(), self.held, self.mix.silent_for_ms());
+            let (target, playing) = match step {
                 Next::Wait => break,
                 Next::Play => {
                     self.held = false;
-                    self.line.toward(self.mix.get())
+                    (self.line.toward(self.mix.get()), true)
                 }
-                step => {
+                Next::End => {
+                    // Never emit a 20 ms blip or signal `mix.start()` if cancelled before first play or already silenced.
+                    if self.held || !self.mix.has_started() {
+                        self.ended = true;
+                        break;
+                    }
+                    self.held = true;
+                    self.ended = true;
+                    (self.line.cur.silent(), false)
+                }
+                Next::Hold => {
                     if !self.held && !stopped && !self.line.is_over() {
                         log_line(format_args!("voice: silenced, the game stopped ticking"));
                     }
                     self.held = true;
-                    self.ended = step == Next::End;
-                    self.line.cur.silent()
+                    (self.line.cur.silent(), false)
                 }
             };
             self.line.render(target, self.out.buffer(i));
@@ -512,7 +592,9 @@ impl Player {
                 return false;
             }
             self.moved = Instant::now();
-            self.mix.start();
+            if playing {
+                self.mix.start();
+            }
         }
         if self.out.is_idle() {
             self.moved = Instant::now();
@@ -594,8 +676,15 @@ impl WaveOut {
     fn is_free(&self, i: usize) -> bool {
         use windows_sys::Win32::Media::Audio::WHDR_DONE;
         let s = &self.slots[i];
-        // SAFETY: aligned (see `Slot`); volatile as the driver writes the flag from its own thread.
-        !s.queued || unsafe { (&raw const s.hdr.dwFlags).read_volatile() } & WHDR_DONE != 0
+        if !s.queued {
+            return true;
+        }
+        // SAFETY: aligned (see `Slot`); volatile + Acquire fence prevents `pcm` writes from reordering before `WHDR_DONE`.
+        let done = unsafe { (&raw const s.hdr.dwFlags).read_volatile() } & WHDR_DONE != 0;
+        if done {
+            std::sync::atomic::fence(Ordering::Acquire);
+        }
+        done
     }
 
     fn free_slot(&self) -> Option<usize> {

@@ -142,6 +142,64 @@ impl Client {
     }
 }
 
+#[cfg(not(test))]
+struct SaveWorker {
+    tx: Option<std::sync::mpsc::Sender<String>>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(not(test))]
+impl SaveWorker {
+    fn new(path: PathBuf) -> Option<Self> {
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        let join = std::thread::Builder::new()
+            .name("street_services_rep_save".into())
+            .spawn(move || {
+                while let Ok(mut text) = rx.recv() {
+                    // Coalesce burst updates so only the latest snapshot hits disk.
+                    while let Ok(newer) = rx.try_recv() {
+                        text = newer;
+                    }
+                    write_snapshot(&path, &text);
+                }
+            })
+            .ok()?;
+        Some(Self { tx: Some(tx), join: Some(join) })
+    }
+
+    fn send(&self, text: String) -> Result<(), String> {
+        match &self.tx {
+            Some(tx) => tx.send(text).map_err(|e| e.0),
+            None => Err(text),
+        }
+    }
+}
+
+#[cfg(not(test))]
+impl Drop for SaveWorker {
+    fn drop(&mut self) {
+        self.tx.take();
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
+}
+
+fn write_snapshot(path: &Path, text: &str) {
+    let tmp = path.with_extension("ini.tmp");
+    // On the disk before it takes the place of the old one: a power cut leaves one or the other, never an empty file.
+    let done = std::fs::File::create(&tmp)
+        .and_then(|mut f| f.write_all(text.as_bytes()).and_then(|()| f.sync_all()))
+        .and_then(|()| std::fs::rename(&tmp, path));
+    match done {
+        Ok(()) => _ = std::fs::copy(path, path.with_extension("ini.bak")),
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            log_line(format_args!("client memory not saved: {e}"));
+        }
+    }
+}
+
 pub struct Reputation {
     path: PathBuf,
     /// `[jason, lucia]`.
@@ -151,6 +209,8 @@ pub struct Reputation {
     /// The file exists but could not be read yet (locked): never saved over. Holds the events to
     /// replay on it once it is read.
     unread: Option<Vec<(usize, String, ClientEvent)>>,
+    #[cfg(not(test))]
+    writer: Option<SaveWorker>,
 }
 
 /// `[jason]`, `[lucia]`, or `[jason:<district>]`: whose record, and where.
@@ -226,7 +286,16 @@ impl Reputation {
     /// Read at launch; a missing file is created there and then.
     pub fn load(mods_dir: &Path) -> Self {
         let path = mods_dir.join(FILE_NAME);
-        let mut rep = Self { path, records: Default::default(), forgive_clock: [0.0; 2], unread: Some(Vec::new()) };
+        #[cfg(not(test))]
+        let writer = SaveWorker::new(path.clone());
+        let mut rep = Self {
+            path,
+            records: Default::default(),
+            forgive_clock: [0.0; 2],
+            unread: Some(Vec::new()),
+            #[cfg(not(test))]
+            writer,
+        };
         if rep.read_if_needed() && !rep.path.exists() {
             rep.save();
         }
@@ -295,15 +364,14 @@ impl Reputation {
         if self.unread.is_some() {
             return;
         }
-        let tmp = self.path.with_extension("ini.tmp");
-        // On the disk before it takes the place of the old one: a power cut leaves one or the other, never an empty file.
-        let done = std::fs::File::create(&tmp)
-            .and_then(|mut f| f.write_all(render(&self.records).as_bytes()).and_then(|()| f.sync_all()))
-            .and_then(|()| std::fs::rename(&tmp, &self.path));
-        match done {
-            Ok(()) => _ = std::fs::copy(&self.path, self.path.with_extension("ini.bak")),
-            Err(e) => log_line(format_args!("client memory not saved: {e}")),
+        let text = render(&self.records);
+        #[cfg(not(test))]
+        if let Some(w) = &self.writer
+            && w.send(text.clone()).is_ok()
+        {
+            return;
         }
+        write_snapshot(&self.path, &text);
     }
 }
 

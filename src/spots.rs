@@ -4,7 +4,10 @@
 //! kerb of a road close by, with nothing before nor against her, lit, right by a lively place, with no parked car before her.
 //! No good point, no woman. The distances come from places measured in game and judged on pictures: 108, then the 461 of the tour.
 
-use crate::bootstrap::{Entity, NativeRuntime, Vec3, native_id, read_mem, scan_nearby_vehicles};
+use crate::bootstrap::{
+    Entity, MIN_USER_ADDR, NativeRuntime, PoolEntitySnapshot, Vec3, native_id, read_mem_slice,
+    scan_nearby_vehicles,
+};
 use std::sync::OnceLock;
 
 /// Street props around the zones and scenario types, from the game's map.
@@ -106,18 +109,18 @@ struct Table {
 impl Table {
     fn parse(b: &[u8]) -> Option<Self> {
         let mut at = 0;
-        let mut words = || -> Option<Vec<[u8; 4]>> {
+        let mut slice = || -> Option<&[[u8; 4]]> {
             let n = u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?) as usize;
-            let list = b.get(at + 4..at + 4 + n * 4)?.as_chunks::<4>().0.to_vec();
+            let bytes = b.get(at + 4..at + 4 + n * 4)?;
             at += 4 + n * 4;
-            Some(list)
+            Some(bytes.as_chunks::<4>().0)
         };
         let m = |a: u8, b: u8| f32::from(i16::from_le_bytes([a, b])) / 4.0;
-        let mut spots = || Some(words()?.into_iter().map(|w| (m(w[0], w[1]), m(w[2], w[3]))).collect::<Vec<_>>());
+        let mut spots = || Some(slice()?.iter().map(|w| (m(w[0], w[1]), m(w[2], w[3]))).collect::<Vec<_>>());
         let (lamps, traffic_lights, thin, bulky) = (spots()?, spots()?, spots()?, spots()?);
         let (wall_lights, works, parking) = (spots()?, spots()?, spots()?);
         let (open, crossings, clutter) = (spots()?, spots()?, spots()?);
-        let mut types = || Some(words()?.into_iter().map(u32::from_le_bytes).collect::<Vec<_>>());
+        let mut types = || Some(slice()?.iter().copied().map(u32::from_le_bytes).collect::<Vec<_>>());
         Some(Self { lamps, traffic_lights, thin, bulky, wall_lights, works, parking, open, crossings, clutter, waits: types()?, serves: types()? })
     }
 
@@ -127,13 +130,31 @@ impl Table {
     }
 }
 
-/// `x, y, metres around` of the places seen to be bad.
-fn refused() -> &'static [[f32; 3]] {
-    static R: OnceLock<Vec<[f32; 3]>> = OnceLock::new();
+/// `x, y, metres around` of the places seen to be bad (sorted by `x` + max radius for fast range query).
+fn refused() -> &'static (Vec<[f32; 3]>, f32) {
+    static R: OnceLock<(Vec<[f32; 3]>, f32)> = OnceLock::new();
     R.get_or_init(|| {
         let line = |l: &str| <[f32; 3]>::try_from(l.split(',').filter_map(|v| v.parse().ok()).collect::<Vec<f32>>()).ok();
-        REFUSED.lines().filter_map(line).collect()
+        let mut list: Vec<[f32; 3]> = REFUSED.lines().filter_map(line).collect();
+        list.sort_by(|a, b| a[0].total_cmp(&b[0]));
+        let max_r = list.iter().map(|r| r[2]).fold(0.0f32, f32::max);
+        (list, max_r)
     })
+}
+
+fn is_refused_place(p: Vec3) -> bool {
+    let (list, max_r) = refused();
+    let from = list.partition_point(|r| r[0] < p.x - *max_r);
+    list[from..]
+        .iter()
+        .take_while(|r| r[0] <= p.x + *max_r)
+        .any(|r| {
+            let dy = (p.y - r[1]).abs();
+            dy < r[2] && {
+                let dx = p.x - r[0];
+                dx * dx + dy * dy < r[2] * r[2]
+            }
+        })
 }
 
 /// The place seen to be good at `p`: where the car stops, when it is on a car park.
@@ -158,7 +179,18 @@ pub fn stop_on_a_car_park(p: Vec3) -> Option<(Vec3, f32)> {
 /// Those within `r` metres of `p` (`list` is sorted by x).
 fn within(list: &[(f32, f32)], p: Vec3, r: f32) -> impl Iterator<Item = (f32, f32)> + '_ {
     let from = list.partition_point(|q| q.0 < p.x - r);
-    list[from..].iter().copied().take_while(move |q| q.0 <= p.x + r).filter(move |q| (q.0 - p.x).hypot(q.1 - p.y) <= r)
+    let r2 = r * r;
+    list[from..]
+        .iter()
+        .copied()
+        .take_while(move |q| q.0 <= p.x + r)
+        .filter(move |q| {
+            let dy = (q.1 - p.y).abs();
+            dy <= r && {
+                let dx = q.0 - p.x;
+                dx * dx + dy * dy <= r2
+            }
+        })
 }
 
 /// Something of the street stands between `p` and the road, less than `half_width` off the line.
@@ -186,23 +218,26 @@ fn parked_before(p: Vec3, node: Vec3, at: (f32, f32)) -> bool {
     ahead > -1.0 && ahead < lane && side.abs() < PARKED_SIDE_M
 }
 
-/// Before a space of her side of the road, or the end of the next one.
-fn beside_a_space(p: Vec3, node: Vec3, at: (f32, f32)) -> bool {
-    let (ahead, side, lane) = from_her(p, node, at);
-    ahead > -PARKED_LANE_M && ahead < lane && side.abs() <= SPACE_SIDE_M
-}
-
-/// Between two spaces of the same side of the road.
-fn in_a_row(t: &Table, p: Vec3, node: Vec3) -> bool {
+/// Before a space of her side of the road, or between two spaces of the same row (single parking scan).
+fn near_parking_spaces(t: &Table, p: Vec3, node: Vec3) -> bool {
     let (mut left, mut right) = (false, false);
     for space in within(&t.parking, p, 20.0) {
         let (ahead, side, lane) = from_her(p, node, space);
-        if ahead > -PARKED_LANE_M && ahead < lane && side.abs() <= ROW_M {
-            left |= side < 0.0;
-            right |= side > 0.0;
+        if ahead > -PARKED_LANE_M && ahead < lane {
+            let abs_side = side.abs();
+            if abs_side <= SPACE_SIDE_M {
+                return true;
+            }
+            if abs_side <= ROW_M {
+                left |= side < 0.0;
+                right |= side > 0.0;
+                if left && right {
+                    return true;
+                }
+            }
         }
     }
-    left && right
+    false
 }
 
 /// Points of a vehicle's outline and middle line, every half metre. `size`: its model's corners.
@@ -233,16 +268,17 @@ fn mark(t: &Table, p: Vec3, node: Vec3, traffic: Option<i32>, walkers: usize, sh
     }
     let walls = within(&t.wall_lights, p, WALL_LIGHT_M).count();
     // A zone of the ini may lie off the table: its light is unknown.
-    let known = within(&t.bulky, p, 90.0).next().is_some();
-    if known && lamps + walls + shops == 0 {
+    if lamps + walls + shops == 0 && within(&t.bulky, p, 90.0).next().is_some() {
         return Err(SpotReject::Dark);
     }
     if within(&t.traffic_lights, p, TRAFFIC_LIGHT_M).next().is_some() || within(&t.crossings, p, CROSSING_SIGN_M).next().is_some() {
         return Err(SpotReject::Crossing);
     }
-    if in_front(&t.thin, p, node, 0.8) || in_front(&t.bulky, p, node, 1.6) || in_a_row(t, p, node) || within(&t.parking, p, 20.0).any(|car| beside_a_space(p, node, car))
+    if in_front(&t.thin, p, node, 0.8)
+        || in_front(&t.bulky, p, node, 1.6)
+        || near_parking_spaces(t, p, node)
         || within(&t.clutter, p, CLUTTER_M).any(|q| from_her(p, node, q).0 > -0.5)
-        || refused().iter().any(|r| (p.x - r[0]).hypot(p.y - r[1]) < r[2])
+        || is_refused_place(p)
     {
         return Err(SpotReject::Hidden);
     }
@@ -262,15 +298,19 @@ fn widest_angle(axes: &[f32]) -> f32 {
 }
 
 fn at_a_corner(rt: &NativeRuntime, p: Vec3) -> bool {
-    let axes: Vec<f32> = (0..12u8)
-        .filter_map(|k| {
-            let (s, c) = (f32::from(k) * std::f32::consts::TAU / 12.0).sin_cos();
-            rt.get_closest_vehicle_node(Vec3::new(p.x + 14.0 * c, p.y + 14.0 * s, p.z))
-        })
-        .filter(|(n, _)| n.dist_2d(p) < 18.0)
-        .map(|(_, h)| h)
-        .collect();
-    widest_angle(&axes) >= CORNER_DEG
+    let mut axes = [0.0f32; 12];
+    let mut len = 0usize;
+    for k in 0..12u8 {
+        let (s, c) = (f32::from(k) * std::f32::consts::TAU / 12.0).sin_cos();
+        if let Some((n, h)) = rt.get_closest_vehicle_node(Vec3::new(p.x + 14.0 * c, p.y + 14.0 * s, p.z))
+            && n.dist_2d(p) < 18.0
+            && (n.z - p.z).abs() <= 3.5
+        {
+            axes[len] = h;
+            len += 1;
+        }
+    }
+    widest_angle(&axes[..len]) >= CORNER_DEG
 }
 
 /// Which way (radians) the game turns the ped at that point.
@@ -347,18 +387,41 @@ fn driver_at(s: &Spot, along: f32) -> Vec3 {
     Vec3::new(p.x + (s.node.x - p.x) / d * m - sin * along, p.y + (s.node.y - p.y) / d * m + cos * along, p.z + 1.0)
 }
 
-/// The game's scenario points within `r` metres: `(point, position, type)`, the active ones.
-fn points(rt: &NativeRuntime, at: Vec3, r: f32) -> Vec<Point> {
+/// The game's scenario points within `r` metres: `(point, position, type)`, filtered to active wait/serve types.
+fn points(rt: &NativeRuntime, t: &Table, at: Vec3, r: f32) -> Vec<Point> {
     let mut list = 0u64;
     let c = at.to_cells();
     let n = rt.call_i32(native_id::GET_SCENARIO_POINTS_IN_AREA, &[c[0], c[1], u64::from(r.to_bits()), &raw mut list as u64]);
-    // The game keeps this list: 16-byte cells from +0x28, `(point, 0)` each.
-    (0..n.clamp(0, 2000) as usize)
-        .filter_map(|i| read_mem::<u64>(list as usize + 0x28 + i * 16))
-        .filter(|&id| id != 0 && rt.call_bool(native_id::DOES_SCENARIO_POINT_EXIST, &[id, 0]) && rt.call_bool(native_id::IS_SCENARIO_POINT_ACTIVE, &[id, 0]))
-        .map(|id| (id, rt.call_vec3(native_id::GET_SCENARIO_POINT_COORDS, &[id, 0, 1]), rt.call_u32(native_id::GET_SCENARIO_POINT_TYPE, &[id, 0])))
-        .filter(|(_, p, _)| p.is_finite_valid())
-        .collect()
+    let count = n.clamp(0, 2000) as usize;
+    if count == 0 || (list as usize) < MIN_USER_ADDR {
+        return Vec::new();
+    }
+    let Some(base_addr) = (list as usize).checked_add(0x28) else {
+        return Vec::new();
+    };
+    // The game keeps this list: 16-byte cells from +0x28, `(point, 0)` each. Read in one bulk copy.
+    let mut cells = vec![[0u64; 2]; count];
+    if !read_mem_slice(base_addr, &mut cells) {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(count / 4);
+    for [id, _] in cells {
+        if id == 0
+            || !rt.call_bool(native_id::DOES_SCENARIO_POINT_EXIST, &[id, 0])
+            || !rt.call_bool(native_id::IS_SCENARIO_POINT_ACTIVE, &[id, 0])
+        {
+            continue;
+        }
+        let kind = rt.call_u32(native_id::GET_SCENARIO_POINT_TYPE, &[id, 0]);
+        if t.waits.binary_search(&kind).is_err() && t.serves.binary_search(&kind).is_err() {
+            continue;
+        }
+        let p = rt.call_vec3(native_id::GET_SCENARIO_POINT_COORDS, &[id, 0, 1]);
+        if p.is_finite_valid() {
+            out.push((id, p, kind));
+        }
+    }
+    out
 }
 
 pub fn available(rt: &NativeRuntime) -> bool {
@@ -379,19 +442,65 @@ pub fn available(rt: &NativeRuntime) -> bool {
 /// Points around him that suit her, best first. `keep` holds the caller's own rules (distances, pavement band): the road's
 /// node must come out of it. What was refused, for the log.
 pub fn around(rt: &NativeRuntime, him: Vec3, r: f32, keep: impl FnMut(Vec3) -> Option<(Vec3, f32)>) -> (Vec<Spot>, String) {
-    among(rt, Table::get(), &points(rt, him, r + AROUND_M), him, r, keep)
+    let t = Table::get();
+    among(rt, t, &points(rt, t, him, r + AROUND_M), him, r, keep)
 }
 
 type Point = (u64, Vec3, u32);
 
 fn among(rt: &NativeRuntime, t: &Table, all: &[Point], him: Vec3, r: f32, mut keep: impl FnMut(Vec3) -> Option<(Vec3, f32)>) -> (Vec<Spot>, String) {
     let (mut spots, mut seen, mut refused) = (Vec::new(), 0, [0usize; 4]);
-    for &(id, pos, kind) in all.iter().filter(|(_, p, kind)| p.dist_2d(him) <= r && t.waits.binary_search(kind).is_ok()) {
+    let mut wait_pts: Vec<(u64, Vec3, u32)> = Vec::new();
+    let mut serve_pts: Vec<(u64, Vec3)> = Vec::new();
+    for &(id, pos, kind) in all {
+        if t.waits.binary_search(&kind).is_ok() {
+            wait_pts.push((id, pos, kind));
+        }
+        if t.serves.binary_search(&kind).is_ok() {
+            serve_pts.push((id, pos));
+        }
+    }
+    let r2 = r * r;
+    let crowd_r2 = CROWD_M * CROWD_M;
+    let shop_r2 = SHOP_M * SHOP_M;
+    for &(id, pos, kind) in &wait_pts {
+        let dx = pos.x - him.x;
+        let dy = pos.y - him.y;
+        if dx * dx + dy * dy > r2 {
+            continue;
+        }
         seen += 1;
+        // Run cheap spatial/band filter before native `GET_SCENARIO_POINT_USER`.
+        let Some((node, node_heading)) = keep(pos) else { continue };
         let used = rt.call_raw(native_id::GET_SCENARIO_POINT_USER, &[id, 0]).is_some_and(|c| c[0] != 0);
-        let Some((node, node_heading)) = (!used).then(|| keep(pos)).flatten() else { continue };
-        let near = |kinds: &[u32], r: f32| all.iter().filter(|(o, p, k)| *o != id && p.dist_2d(pos) < r && kinds.binary_search(k).is_ok()).count();
-        match mark(t, pos, node, rt.road_traffic(node), near(&t.waits, CROWD_M), near(&t.serves, SHOP_M)) {
+        if used {
+            continue;
+        }
+        let mut walkers = 0usize;
+        for &(o, p, _) in &wait_pts {
+            if o != id {
+                let (wx, wy) = (p.x - pos.x, p.y - pos.y);
+                if wx * wx + wy * wy < crowd_r2 {
+                    walkers += 1;
+                    if walkers >= CROWD {
+                        break;
+                    }
+                }
+            }
+        }
+        let mut shops = 0usize;
+        for &(o, p) in &serve_pts {
+            if o != id {
+                let (sx, sy) = (p.x - pos.x, p.y - pos.y);
+                if sx * sx + sy * sy < shop_r2 {
+                    shops += 1;
+                    if shops >= 6 {
+                        break;
+                    }
+                }
+            }
+        }
+        match mark(t, pos, node, rt.road_traffic(node), walkers, shops) {
             Ok(mark) => spots.push(Spot { id, pos, node, node_heading, mark, kind, edge: 0.0 }),
             Err(_) if accepted(pos).is_some() => spots.push(Spot { id, pos, node, node_heading, mark: ACCEPTED_MARK, kind, edge: 0.0 }),
             Err(why) => refused[why as usize] += 1,
@@ -413,11 +522,47 @@ pub fn on_the_edge(rt: &NativeRuntime, s: &Spot) -> Option<f32> {
     let (ux, uy) = ((s.node.x - s.pos.x) / d, (s.node.y - s.pos.y) / d);
     let at = |x: f32, y: f32| Vec3::new(s.pos.x + x, s.pos.y + y, s.pos.z + 1.0);
     let edge = road_edge(|m| rt.is_point_on_road(at(ux * m, uy * m), Entity::NONE))?;
-    let feet = (0..12u8).map(|k| (f32::from(k) * std::f32::consts::TAU / 12.0).sin_cos()).map(|(s, c)| rt.ground_material(at(FEET_M * c, FEET_M * s)));
-    let ground = |m: f32| (rt.ground_material(at(ux * m, uy * m)), rt.get_ground_z(at(ux * m, uy * m)));
-    // Past the edge by a metre: the kerb may be the edge itself.
-    let line: Vec<_> = (0..=((edge + 1.0) / STEP_M) as u8).map(|k| ground(f32::from(k) * STEP_M)).collect();
-    behind_a_kerb(&line, feet).then_some(edge)
+    let probe_ground = |m: f32| {
+        let pt = at(ux * m, uy * m);
+        let (mat, gz) = rt.ground_material_and_z(pt);
+        (mat, gz.or_else(|| rt.get_ground_z(pt)))
+    };
+    let step0 = probe_ground(0.0);
+    let tarmac = |m: Option<u32>| m.is_some_and(|m| TARMAC.contains(&m));
+    // Short-circuit before probing the full line when step 0 has no native material or already disqualifies.
+    if step0.0.is_none() {
+        return Some(edge);
+    }
+    if step0.0.is_some_and(|m| SOFT.contains(&m)) || tarmac(step0.0) {
+        return None;
+    }
+    let mut feet_ok = true;
+    for k in 0..12u8 {
+        let (fs, fc) = (f32::from(k) * std::f32::consts::TAU / 12.0).sin_cos();
+        if tarmac(rt.ground_material(at(FEET_M * fc, FEET_M * fs))) {
+            feet_ok = false;
+            break;
+        }
+    }
+    if !feet_ok {
+        return None;
+    }
+    // Probe step-by-step toward the road, stopping 5 steps past the first tarmac.
+    let max_steps = ((edge + 1.0) / STEP_M) as usize;
+    let mut line = Vec::with_capacity(max_steps + 1);
+    line.push(step0);
+    let mut stop_at: Option<usize> = None;
+    for k in 1..=max_steps {
+        let g = probe_ground(k as f32 * STEP_M);
+        if stop_at.is_none() && tarmac(g.0) {
+            stop_at = Some(k + 4);
+        }
+        line.push(g);
+        if stop_at.is_some_and(|lim| k >= lim) {
+            break;
+        }
+    }
+    behind_a_kerb(&line, std::iter::empty()).then_some(edge)
 }
 
 /// The first metre of road, not farther than a pavement goes.
@@ -466,27 +611,40 @@ fn room_around(rt: &NativeRuntime, s: &Spot, z: f32) -> bool {
     })
 }
 
-/// Rays from her body to a driver's eyes `along` metres down the road that meet something: heights by width, `EYES_ON` in all.
-fn hidden_from(rt: &NativeRuntime, s: &Spot, z: f32, along: f32) -> usize {
+/// Rays from her body to a driver's eyes `along` metres down the road that meet something, stopping once `limit` is exceeded.
+fn hidden_from_capped(rt: &NativeRuntime, s: &Spot, z: f32, along: f32, limit: usize) -> usize {
     let (p, at) = (s.pos, driver_at(s, along));
     let eye = Vec3::new(at.x, at.y, rt.get_ground_z(at).unwrap_or(s.node.z) + 1.2);
     let k = p.dist_2d(eye).max(0.1);
     let (vx, vy) = ((eye.x - p.x) / k, (eye.y - p.y) / k);
-    let from = [-HALF_WIDTH_M, 0.0, HALF_WIDTH_M].into_iter().flat_map(|w| [0.3, 0.6, 0.9, 1.2, 1.5].map(|up| Vec3::new(p.x - vy * w, p.y + vx * w, z + up)));
-    from.filter(|&f| rt.ray_hit(f, eye).is_none_or(|hit| hit.is_some_and(|h| h < f.dist(eye) - LANE_M))).count()
+    let mut hidden = 0usize;
+    for w in [-HALF_WIDTH_M, 0.0, HALF_WIDTH_M] {
+        for up in [0.3, 0.6, 0.9, 1.2, 1.5] {
+            let f = Vec3::new(p.x - vy * w, p.y + vx * w, z + up);
+            if rt.ray_hit(f, eye).is_none_or(|hit| hit.is_some_and(|h| h < f.dist(eye) - LANE_M)) {
+                hidden += 1;
+                if hidden > limit {
+                    return hidden;
+                }
+            }
+        }
+    }
+    hidden
 }
 
 /// The driver who stops before her sees all of her, which is also the way she walks to the car; those who come from either side, most of
 /// her. Measured 5 m away: half of her hidden at 29 bad places; farther, good and bad places do not differ.
-fn whole_from_the_road(hidden: impl Fn(f32) -> usize) -> bool {
-    hidden(0.0) == 0 && [-5.0, 5.0].into_iter().all(|along| hidden(along) <= EYES_ON / 2)
+fn whole_from_the_road(hidden: impl Fn(f32, usize) -> usize) -> bool {
+    hidden(0.0, 0) == 0 && [-5.0, 5.0].into_iter().all(|along| hidden(along, EYES_ON / 2) <= EYES_ON / 2)
 }
 
 /// This car stands empty before her, whichever part of it. One that drives or waits at the lights has somebody at the wheel.
 fn stands_empty_before(rt: &NativeRuntime, car: Entity, p: Vec3, node: Vec3) -> bool {
+    if rt.get_ped_in_vehicle_seat(car, -1).is_valid() {
+        return false;
+    }
     let size = rt.get_model_dimensions(rt.get_entity_model_key(car)).unwrap_or_default();
-    !rt.get_ped_in_vehicle_seat(car, -1).is_valid()
-        && outline(rt.get_entity_coords(car), rt.get_entity_heading(car), size).any(|c| parked_before(p, node, c))
+    outline(rt.get_entity_coords(car), rt.get_entity_heading(car), size).any(|c| parked_before(p, node, c))
 }
 
 /// The empty car before a woman who waits at `p`: the `known` one if it is still there, else one a ray from past her body
@@ -501,15 +659,25 @@ pub fn empty_car_before(rt: &NativeRuntime, p: Vec3, node: Vec3, known: Entity, 
     }
     let near = scan_nearby_vehicles(rt.base(), p, PARKED_SIDE_M + LONGEST_HALF_M, 20);
     let rays = near.into_iter().filter_map(|v| {
+        if (v.pos.z - p.z).abs() > 3.5 {
+            return None;
+        }
+        let (ahead, side, lane) = from_her(p, node, (v.pos.x, v.pos.y));
+        if ahead < -LONGEST_HALF_M || ahead > lane + LONGEST_HALF_M || side.abs() > PARKED_SIDE_M + LONGEST_HALF_M {
+            return None;
+        }
         let k = 0.7 / p.dist_2d(v.pos).max(0.7);
         rt.ray_entity(Vec3::new(p.x + (v.pos.x - p.x) * k, p.y + (v.pos.y - p.y) * k, p.z + 0.6), v.pos)
     });
     rays.into_iter().find(|&car| blocks(car)).unwrap_or(Entity::NONE)
 }
 
-/// An empty car stands before that point. One no ray meets counts by its middle.
-fn behind_a_parked_car(rt: &NativeRuntime, p: Vec3, node: Vec3) -> bool {
-    scan_nearby_vehicles(rt.base(), p, 20.0, 40).into_iter().any(|v| {
+/// An empty car stands before that point. One no ray meets counts by its middle (on the same vertical level).
+fn behind_a_parked_car_from(rt: &NativeRuntime, vehicles: &[PoolEntitySnapshot], p: Vec3, node: Vec3) -> bool {
+    vehicles.iter().any(|v| {
+        if p.dist_2d(v.pos) > 20.0 || (v.pos.z - p.z).abs() > 3.5 {
+            return false;
+        }
         let (ahead, side, lane) = from_her(p, node, (v.pos.x, v.pos.y));
         if ahead < -LONGEST_HALF_M || ahead > lane + LONGEST_HALF_M || side.abs() > PARKED_SIDE_M + LONGEST_HALF_M {
             return false;
@@ -520,23 +688,28 @@ fn behind_a_parked_car(rt: &NativeRuntime, p: Vec3, node: Vec3) -> bool {
     })
 }
 
-/// The checks that cost: rays to the road, the roads around, cars about.
+/// The checks that cost: cars about, roads around, rays to the road (cheapest rejections first).
 pub fn check(rt: &NativeRuntime, s: &Spot) -> Result<(), SpotReject> {
-    if behind_a_parked_car(rt, s.pos, s.node) {
+    // Single vehicle pool scan reused for both 20 m parked-car checks and 60 m traffic presence.
+    let vehicles = scan_nearby_vehicles(rt.base(), s.pos, 60.0, 40);
+    if behind_a_parked_car_from(rt, &vehicles, s.pos, s.node) {
         return Err(SpotReject::Hidden);
     }
     if accepted(s.pos).is_some() {
         return Ok(());
     }
-    let z = rt.get_ground_z(Vec3::new(s.pos.x, s.pos.y, s.pos.z + 1.0)).unwrap_or(s.pos.z);
-    if !seen_from_the_road(rt, s.pos, s.node, s.node_heading) || !whole_from_the_road(|along| hidden_from(rt, s, z, along)) || !room_around(rt, s, z) {
-        return Err(SpotReject::Hidden);
+    if vehicles.is_empty() {
+        return Err(SpotReject::Dead);
     }
     if at_a_corner(rt, s.pos) {
         return Err(SpotReject::Crossing);
     }
-    if scan_nearby_vehicles(rt.base(), s.pos, 60.0, 1).is_empty() {
-        return Err(SpotReject::Dead);
+    let z = rt.get_ground_z(Vec3::new(s.pos.x, s.pos.y, s.pos.z + 1.0)).unwrap_or(s.pos.z);
+    if !seen_from_the_road(rt, s.pos, s.node, s.node_heading)
+        || !whole_from_the_road(|along, limit| hidden_from_capped(rt, s, z, along, limit))
+        || !room_around(rt, s, z)
+    {
+        return Err(SpotReject::Hidden);
     }
     Ok(())
 }

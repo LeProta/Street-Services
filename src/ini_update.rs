@@ -31,8 +31,10 @@ pub fn install(path: &Path, new: &str, released: &str) {
     } else if std::fs::write(path, new).is_err() {
         return;
     }
-    if known.as_deref() != Some(new) {
-        let _ = replace(&copy, new);
+    if known.as_deref() != Some(new)
+        && let Err(e) = replace(&copy, new)
+    {
+        log_line(format_args!("{} not updated: {e}", copy.display()));
     }
 }
 
@@ -54,12 +56,24 @@ fn update(path: &Path, old: &str, new: &str) -> std::io::Result<()> {
 
 /// On the disk before it takes the place of the old one: a power cut leaves one or the other.
 fn replace(path: &Path, text: &str) -> std::io::Result<()> {
-    let tmp = path.with_extension("ini.tmp");
-    let mut f = std::fs::File::create(&tmp)?;
-    f.write_all(text.as_bytes())?;
-    f.sync_all()?;
-    drop(f);
-    std::fs::rename(&tmp, path)
+    let mut tmp_os = path.as_os_str().to_os_string();
+    tmp_os.push(".tmp");
+    let tmp = std::path::PathBuf::from(tmp_os);
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
 }
 
 enum Line {

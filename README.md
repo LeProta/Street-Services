@@ -17,7 +17,7 @@ The mod doesn't need any other mod. Everything on screen goes through the game's
 ### Encounters
 - 23 districts in three tiers (street/motel, nightlife/downtown, VIP), open from `21:00` to `05:00`. Rain thins the street out and a thunderstorm empties it. A few districts currently have no usable spot.
 - In VIP districts, women only get into a sports or luxury car.
-- Spawns use the game's scenario points (`GET_SCENARIO_POINTS_IN_AREA`), on sidewalks only. The mod checks the ground, the road, the view, nearby objects, parking spaces, shops and parked cars before using one.
+- Spawns use the game's scenario points (`GET_SCENARIO_POINTS_IN_AREA`), on sidewalks only, far ahead of the car (`55–110 m` by default, with speed lead and off-screen preference to avoid pop-in). The mod checks the ground, the road, the view, nearby objects, parking spaces, shops and parked cars before using one.
 - On a dry night the first woman in a district always shows up if there is a good spot in range. The next ones are random, based on the district and `frequency_scale` (`0` turns spawns off).
 - Up to 3 women wait in an area, each with her own idle pose. In a few places two of them may stand together.
 - Call her with the horn or the hail key, or just stop beside her. A menu lists the three services with their prices, one button each. Cancelling ends the encounter.
@@ -27,7 +27,7 @@ The mod doesn't need any other mod. Everything on screen goes through the game's
 ### Money and reputation
 - Three services: Quick, Standard and Deluxe. The price depends on the district, the class of your car and `price_multiplier`. As in the original scenes, services are counted in animation loops. They last about 38 s, 50 s and 74 s, and `service_duration_scale` changes that.
 - Payment comes out of the in-game wallet. A service restores health, stamina and calm.
-- You can take your money back from her body, at the cost of 30 reputation points. She sometimes steals a few bills herself: she pockets them on her way out and your character notices a bit later.
+- You can take your money back from her body or by robbing her at gunpoint, at the cost of 30 reputation points. She sometimes steals a few bills herself: she pockets them on her way out and your character notices a bit later.
 - Muggings happen, mostly in poor districts. One man, sometimes two, bare-handed or with a knife or a pistol, comes for you or for the parked car. She may be in on it, in which case she gets out, hits you and insults you. Parts of the accomplice's behavior still haven't been tested in game.
 - The mod remembers how you treat people (`street_services_clients.ini`): rank, discount, a warmer greeting for regulars, refusals and a lasting recovery bonus.
   - At -30 every woman in that district refuses you until you are back to -15. You regain one point per minute of play.
@@ -121,7 +121,7 @@ On a keyboard, use the key the game draws next to each line. It follows your own
 
 A service you can't afford is greyed out. If you can't afford any of them, the prices stay up for about 3 seconds, then she gets annoyed and leaves.
 
-Some car actions share buttons with the menu (exit, handbrake, camera, headlights, ducking). They are blocked at the window, in the menu, during the talk and during the service. During the service all other driving and character actions are blocked too, except "Quit" and looking around.
+Some car and world-context actions share buttons with the menu (exit, handbrake, camera, headlights, ducking, interaction/context prompts such as gas stations). They are blocked at the window, in the menu, during the talk and during the service, and active menus register at maximum prompt priority so Accept/Decline win over competing world prompts. During the service all other driving and character actions are blocked too, except "Quit" and looking around.
 
 `horn_key`, `cancel_key` and `Enter` are only fallbacks for when the game's prompts or actions are missing. `cancel_key` also works while she is getting in and during the drive.
 

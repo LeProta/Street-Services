@@ -1323,6 +1323,11 @@ pub struct AnimController {
     seat_bone_idx: i32,
     driver_seat_bone_idx: i32,
     wheel_bone_idx: i32,
+    npc_back_bone_idx: i32,
+    npc_pelvis_bone_idx: i32,
+    player_r_hand_bone_idx: i32,
+    player_l_upper_arm_bone_idx: i32,
+    player_r_upper_arm_bone_idx: i32,
     seat_span_scale: f32,
     seat_base_offset: Vec3,
     /// His right shoulder ahead of his pelvis (car y), measured with `driver_pelvis_in_pseat`.
@@ -1427,6 +1432,11 @@ impl AnimController {
             seat_bone_idx: -1,
             driver_seat_bone_idx: -1,
             wheel_bone_idx: -1,
+            npc_back_bone_idx: -1,
+            npc_pelvis_bone_idx: -1,
+            player_r_hand_bone_idx: -1,
+            player_l_upper_arm_bone_idx: -1,
+            player_r_upper_arm_bone_idx: -1,
             seat_span_scale: 1.0,
             seat_base_offset: Vec3::new(0.0, -0.14, 0.0),
             driver_pelvis_in_pseat: None,
@@ -1656,6 +1666,11 @@ impl AnimController {
         self.seat_bone_idx = -1;
         self.driver_seat_bone_idx = -1;
         self.wheel_bone_idx = -1;
+        self.npc_back_bone_idx = if npc_ped.is_valid() { rt.get_entity_bone_index_by_name(npc_ped, DRIVER_HAND_BONE) } else { -1 };
+        self.npc_pelvis_bone_idx = if npc_ped.is_valid() { rt.get_entity_bone_index_by_name(npc_ped, "SKEL_Pelvis") } else { -1 };
+        self.player_r_hand_bone_idx = if player_ped.is_valid() { rt.get_entity_bone_index_by_name(player_ped, "SKEL_R_Hand") } else { -1 };
+        self.player_l_upper_arm_bone_idx = if player_ped.is_valid() { rt.get_entity_bone_index_by_name(player_ped, "SKEL_L_UpperArm") } else { -1 };
+        self.player_r_upper_arm_bone_idx = if player_ped.is_valid() { rt.get_entity_bone_index_by_name(player_ped, "SKEL_R_UpperArm") } else { -1 };
         self.seat_span_scale = 1.0;
         self.seat_base_offset = Vec3::new(0.0, -0.14, 0.0);
         self.driver_pelvis_in_pseat = None;
@@ -2004,9 +2019,22 @@ impl AnimController {
         }
 
         // Wait until both passenger (and optional driver) dicts are ready so both start in lockstep.
-        let both_ready = self.dict_loaded && (!self.allow_player_anim || self.player_dict_loaded);
+        // If only the optional driver dict failed to stream within `MAX_STREAM_WAIT_SECS`, drop it so
+        // the already-loaded passenger animation starts cleanly instead of stalling the whole service.
+        let mut both_ready = self.dict_loaded && (!self.allow_player_anim || self.player_dict_loaded);
         if !both_ready && !self.using_native_fallback {
             self.stream_wait_secs += dt;
+            if self.stream_wait_secs >= MAX_STREAM_WAIT_SECS
+                && self.dict_loaded
+                && self.allow_player_anim
+                && !self.player_dict_loaded
+            {
+                log_line(format_args!(
+                    "anim_bridge: driver dict timed out after {MAX_STREAM_WAIT_SECS:.1} s; starting passenger clips alone"
+                ));
+                self.stop_player_clips(rt, player_ped);
+                both_ready = true;
+            }
         }
 
         // Attach passenger directly to the vehicle's `seat_pside_f` bone (the original game's `SYNCHRONIZED_SCENE`
@@ -2213,9 +2241,14 @@ impl AnimController {
         // Torso-only driver clips leave clavicles/arms/hands/head to the game's native seated solver:
         // left hand on the rim, right hand resting on his thigh (native idle driving pose, Dominator).
         // In Quick she lies across his lap: his right hand goes on her back instead.
-        if driver_hand_on_her_back(tier, next_phase, self.scene_attached) && player_ped.is_valid() && npc_ped.is_valid() {
+        let veh_alive = self.active_veh.is_valid() && rt.does_entity_exist(self.active_veh);
+        if driver_hand_on_her_back(tier, next_phase, self.scene_attached) && veh_alive && player_ped.is_valid() && npc_ped.is_valid() {
             // World target: with her entity and a bone, his hand stayed at the same place whatever the bone.
-            let bone = rt.get_entity_bone_index_by_name(npc_ped, DRIVER_HAND_BONE);
+            let bone = if self.npc_back_bone_idx >= 0 {
+                self.npc_back_bone_idx
+            } else {
+                rt.get_entity_bone_index_by_name(npc_ped, DRIVER_HAND_BONE)
+            };
             if bone >= 0 {
                 let p = rt.get_world_position_of_entity_bone(npc_ped, bone);
                 let o = rt.get_offset_from_entity_in_world_coords(self.active_veh, Vec3::default());
@@ -2225,7 +2258,11 @@ impl AnimController {
                 if target.is_finite_valid() {
                     rt.set_arm_ik_target_world(player_ped, true, target);
                 }
-                let hand = rt.get_entity_bone_index_by_name(player_ped, "SKEL_R_Hand");
+                let hand = if self.player_r_hand_bone_idx >= 0 {
+                    self.player_r_hand_bone_idx
+                } else {
+                    rt.get_entity_bone_index_by_name(player_ped, "SKEL_R_Hand")
+                };
                 if hand >= 0 {
                     let h = rt.get_world_position_of_entity_bone(player_ped, hand);
                     let u = rt.get_offset_from_entity_in_world_coords(self.active_veh, Vec3::new(0.0, 0.0, 1.0));
@@ -2239,12 +2276,28 @@ impl AnimController {
 
         // Tier 2/3: her hands on his shoulders, however far his seat leans him back.
         let entering = next_phase == AnimPhase::Enter && elapsed >= enter_len - LAP_TRIM_ENTER_S;
-        if tier != ServiceTier::Quick && (next_phase == AnimPhase::Loop || entering) && self.scene_attached && player_ped.is_valid() && npc_ped.is_valid() {
-            let (her, l, r) = (
-                rt.get_entity_bone_index_by_name(npc_ped, "SKEL_Pelvis"),
-                rt.get_entity_bone_index_by_name(player_ped, "SKEL_L_UpperArm"),
-                rt.get_entity_bone_index_by_name(player_ped, "SKEL_R_UpperArm"),
-            );
+        if tier != ServiceTier::Quick
+            && (next_phase == AnimPhase::Loop || entering)
+            && self.scene_attached
+            && veh_alive
+            && player_ped.is_valid()
+            && npc_ped.is_valid()
+        {
+            let her = if self.npc_pelvis_bone_idx >= 0 {
+                self.npc_pelvis_bone_idx
+            } else {
+                rt.get_entity_bone_index_by_name(npc_ped, "SKEL_Pelvis")
+            };
+            let l = if self.player_l_upper_arm_bone_idx >= 0 {
+                self.player_l_upper_arm_bone_idx
+            } else {
+                rt.get_entity_bone_index_by_name(player_ped, "SKEL_L_UpperArm")
+            };
+            let r = if self.player_r_upper_arm_bone_idx >= 0 {
+                self.player_r_upper_arm_bone_idx
+            } else {
+                rt.get_entity_bone_index_by_name(player_ped, "SKEL_R_UpperArm")
+            };
             if her >= 0 && l >= 0 && r >= 0 {
                 let p = rt.get_world_position_of_entity_bone(npc_ped, her);
                 let (a, b) = (rt.get_world_position_of_entity_bone(player_ped, l), rt.get_world_position_of_entity_bone(player_ped, r));
@@ -2397,9 +2450,8 @@ impl AnimController {
         true
     }
 
-    /// Position of one of her bones from the passenger seat bone, in car axes.
-    fn bone_from_seat(&self, rt: &NativeRuntime, npc_ped: Entity, bone: &str) -> Option<Vec3> {
-        let idx = rt.get_entity_bone_index_by_name(npc_ped, bone);
+    /// Position of one of her bones from the passenger seat bone, in car axes (with seat bone height).
+    fn bone_from_seat_idx(&self, rt: &NativeRuntime, npc_ped: Entity, idx: i32) -> Option<(Vec3, f32)> {
         if idx < 0 {
             return None;
         }
@@ -2407,16 +2459,22 @@ impl AnimController {
         let seat = rt.get_world_position_of_entity_bone(self.active_veh, self.seat_bone_idx);
         let o = rt.get_entity_coords(self.active_veh);
         let d = Vec3::new(b.x - seat.x, b.y - seat.y, b.z - seat.z);
-        let along = |axis: Vec3| {
-            let w = rt.get_offset_from_entity_in_world_coords(self.active_veh, axis);
-            d.x * (w.x - o.x) + d.y * (w.y - o.y) + d.z * (w.z - o.z)
-        };
+        let wx = rt.get_offset_from_entity_in_world_coords(self.active_veh, Vec3::new(1.0, 0.0, 0.0));
+        let wy = rt.get_offset_from_entity_in_world_coords(self.active_veh, Vec3::new(0.0, 1.0, 0.0));
+        let wz = rt.get_offset_from_entity_in_world_coords(self.active_veh, Vec3::new(0.0, 0.0, 1.0));
         let v = Vec3::new(
-            along(Vec3::new(1.0, 0.0, 0.0)),
-            along(Vec3::new(0.0, 1.0, 0.0)),
-            along(Vec3::new(0.0, 0.0, 1.0)),
+            d.x * (wx.x - o.x) + d.y * (wx.y - o.y) + d.z * (wx.z - o.z),
+            d.x * (wy.x - o.x) + d.y * (wy.y - o.y) + d.z * (wy.z - o.z),
+            d.x * (wz.x - o.x) + d.y * (wz.y - o.y) + d.z * (wz.z - o.z),
         );
-        (v.is_finite_valid() && v.x.abs() < 1.0 && v.y.abs() < 1.0 && v.z.abs() < 1.2).then_some(v)
+        let seat_h = (seat.x - o.x) * (wz.x - o.x) + (seat.y - o.y) * (wz.y - o.y) + (seat.z - o.z) * (wz.z - o.z);
+        (v.is_finite_valid() && v.x.abs() < 1.0 && v.y.abs() < 1.0 && v.z.abs() < 1.2).then_some((v, seat_h))
+    }
+
+    /// Position of one of her bones from the passenger seat bone, in car axes.
+    fn bone_from_seat(&self, rt: &NativeRuntime, npc_ped: Entity, bone: &str) -> Option<Vec3> {
+        let idx = rt.get_entity_bone_index_by_name(npc_ped, bone);
+        self.bone_from_seat_idx(rt, npc_ped, idx).map(|(v, _)| v)
     }
 
     /// Height of the passenger seat bone above the car's origin, along the car's own up axis.
@@ -2450,12 +2508,20 @@ impl AnimController {
     }
 
     /// Follows the pelvis track of the playing clip (car at rest: bones lag a moving car).
-    fn track_scene_root(&mut self, rt: &NativeRuntime, npc_ped: Entity, dt: f32) {
-        let Some(off) = self.smoothed_anchor else { return };
+    /// Returns the measured seat-bone height when available so `Outro` does not re-query the vehicle basis.
+    fn track_scene_root(&mut self, rt: &NativeRuntime, npc_ped: Entity, dt: f32) -> Option<f32> {
+        let off = self.smoothed_anchor?;
         if rt.get_entity_speed(self.active_veh) > 0.3 {
-            return;
+            return None;
         }
-        let Some(p) = self.bone_from_seat(rt, npc_ped, "SKEL_Pelvis") else { return };
+        let idx = if self.npc_pelvis_bone_idx >= 0 {
+            self.npc_pelvis_bone_idx
+        } else {
+            let i = rt.get_entity_bone_index_by_name(npc_ped, "SKEL_Pelvis");
+            self.npc_pelvis_bone_idx = i;
+            i
+        };
+        let (p, seat_h) = self.bone_from_seat_idx(rt, npc_ped, idx)?;
         let m = rotate_x(Vec3::new(p.x - off.x, p.y - off.y, p.z - off.z), -self.scene_tilt_deg);
         let k = 1.0 - (-dt * SCENE_ROOT_TRACK_HZ).exp();
         let step = |cur: f32, m: f32, r: f32| cur + (m.clamp(r - SCENE_ROOT_TRACK_MAX, r + SCENE_ROOT_TRACK_MAX) - cur) * k;
@@ -2464,6 +2530,7 @@ impl AnimController {
             step(self.root_to_pelvis.y, m.y, SCENE_ROOT_TO_PELVIS.y),
             step(self.root_to_pelvis.z, m.z, SCENE_ROOT_TO_PELVIS.z),
         );
+        Some(seat_h)
     }
 
     /// Stops the driver's clip and drops his dictionaries: the rest of the scene plays without them.
@@ -2784,9 +2851,11 @@ impl AnimController {
             }
             return false;
         }
-        if self.anchor_blend >= 1.0 && (self.scene_stage != SceneStage::Intro || self.scene_t > CLIP_BLEND_SECS + 0.1) {
-            self.track_scene_root(rt, npc_ped, dt);
-        }
+        let tracked_seat_h = if self.anchor_blend >= 1.0 && (self.scene_stage != SceneStage::Intro || self.scene_t > CLIP_BLEND_SECS + 0.1) {
+            self.track_scene_root(rt, npc_ped, dt)
+        } else {
+            None
+        };
         self.scene_t += dt * self.scene_speed;
         let intro_secs = scene.intro.secs_or(3.30);
         let outro_secs = if self.outro_alt { &scene.outro_alt } else { &scene.outro }.secs_or(2.93);
@@ -2840,7 +2909,8 @@ impl AnimController {
         self.anchor_blend = blend;
         // The re-seat lifts the sunken seat at once: she gets up to its native height beforehand.
         let rise = if self.scene_stage == SceneStage::Outro {
-            (self.seat_height - self.seat_bone_height(rt)).clamp(0.0, 0.10) * (1.0 - blend)
+            let cur_h = tracked_seat_h.unwrap_or_else(|| self.seat_bone_height(rt));
+            (self.seat_height - cur_h).clamp(0.0, 0.10) * (1.0 - blend)
         } else {
             0.0
         };
@@ -2989,6 +3059,11 @@ impl AnimController {
         self.seat_bone_idx = -1;
         self.driver_seat_bone_idx = -1;
         self.wheel_bone_idx = -1;
+        self.npc_back_bone_idx = -1;
+        self.npc_pelvis_bone_idx = -1;
+        self.player_r_hand_bone_idx = -1;
+        self.player_l_upper_arm_bone_idx = -1;
+        self.player_r_upper_arm_bone_idx = -1;
         self.seat_span_scale = 1.0;
         self.seat_base_offset = Vec3::new(0.0, -0.14, 0.0);
         self.driver_pelvis_in_pseat = None;

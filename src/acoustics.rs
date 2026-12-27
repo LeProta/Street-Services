@@ -68,6 +68,9 @@ struct Heard {
     place: Place,
     /// What the door changes to gain, pan and distance.
     shift: [f32; 3],
+    /// Positions where `place` was last evaluated (skips 72-ray door fans while stationary).
+    last_cam: Vec3,
+    last_head: Vec3,
 }
 
 #[derive(Default)]
@@ -77,6 +80,8 @@ pub struct Acoustics {
     /// The place is to be looked at again.
     due: Cell<bool>,
     heard: Cell<Option<Heard>>,
+    /// Cached `(ped, SKEL_Head bone index)` to avoid per-frame string lookups while speaking.
+    head_bone: Cell<Option<(Entity, i32)>>,
     /// Since `through` was last asked for.
     silent: Cell<f32>,
     /// The next fan of rays starts from the camera.
@@ -111,11 +116,15 @@ impl Acoustics {
             _ => {
                 self.due.set(false);
                 let from_cam = self.from_cam.replace(!self.from_cam.get());
-                look(rt, ped, at, listener.pos, before.map(|h| h.place), from_cam)
+                let moved = before.is_none_or(|h| {
+                    h.last_cam.dist(listener.pos) > 0.75 || h.last_head.dist(head_of(at)) > 0.75
+                });
+                look(rt, ped, at, listener.pos, before.map(|h| h.place), from_cam, moved)
             }
         };
+        let head_pos = self.bone_head_cached(rt, ped, at).unwrap_or(head_of(at));
         let straight = Mix {
-            pan: side(listener, bone_head(rt, ped, at).unwrap_or(head_of(at))),
+            pan: side(listener, head_pos),
             air_m: at.dist(listener.pos),
             ..listener.mix(ped, at)
         };
@@ -125,7 +134,11 @@ impl Acoustics {
             let k = 1.0 - (-dt / SHIFT_SECS).exp();
             std::array::from_fn(|i| h.shift[i] + (there[i] - h.shift[i]) * k)
         });
-        self.heard.set(Some(Heard { ped, place, shift }));
+        let (last_cam, last_head) = match before {
+            Some(h) if !self.due.get() && h.place == place => (h.last_cam, h.last_head),
+            _ => (listener.pos, head_of(at)),
+        };
+        self.heard.set(Some(Heard { ped, place, shift, last_cam, last_head }));
         Mix {
             gain: (straight.gain + shift[0]).max(0.0),
             pan: straight.pan + shift[1],
@@ -136,19 +149,29 @@ impl Acoustics {
             ..straight
         }
     }
+
+    fn bone_head_cached(&self, rt: &NativeRuntime, ped: Entity, at: Vec3) -> Option<Vec3> {
+        if !rt.has_native(native_id::GET_ENTITY_BONE_INDEX_BY_NAME)
+            || !rt.has_native(native_id::GET_WORLD_POSITION_OF_ENTITY_BONE)
+        {
+            return None;
+        }
+        let idx = match self.head_bone.get() {
+            Some((p, i)) if p == ped => i,
+            _ => {
+                let i = rt.get_entity_bone_index_by_name(ped, "SKEL_Head");
+                self.head_bone.set(Some((ped, i)));
+                i
+            }
+        };
+        (idx >= 0)
+            .then(|| rt.get_world_position_of_entity_bone(ped, idx))
+            .filter(|p| p.is_finite_valid() && p.dist(at) < REACH_M)
+    }
 }
 
 fn head_of(at: Vec3) -> Vec3 {
     Vec3::new(at.x, at.y, at.z + HEAD_M)
-}
-
-/// Where her head really is.
-fn bone_head(rt: &NativeRuntime, ped: Entity, at: Vec3) -> Option<Vec3> {
-    if !rt.has_native(native_id::GET_ENTITY_BONE_INDEX_BY_NAME) || !rt.has_native(native_id::GET_WORLD_POSITION_OF_ENTITY_BONE) {
-        return None;
-    }
-    let i = rt.get_entity_bone_index_by_name(ped, "SKEL_Head");
-    (i >= 0).then(|| rt.get_world_position_of_entity_bone(ped, i)).filter(|p| p.is_finite_valid() && p.dist(at) < REACH_M)
 }
 
 /// Pan of a voice at `p` as the game does it: all on one side from 45° on, ahead or behind, however near.
@@ -169,7 +192,7 @@ fn from_door(listener: &Listener, ped: Entity, at: Vec3, door: Vec3) -> Mix {
 }
 
 /// `before`: what the last look found; `from_cam`: which end an opening is looked for from this time.
-fn look(rt: &NativeRuntime, ped: Entity, at: Vec3, cam: Vec3, before: Option<Place>, from_cam: bool) -> Place {
+fn look(rt: &NativeRuntime, ped: Entity, at: Vec3, cam: Vec3, before: Option<Place>, from_cam: bool, moved: bool) -> Place {
     let head = head_of(at);
     let met = |from, to| rt.ray_meets_map(from, to) == Some(true);
     let (hers, views) = (rt.interior_of(ped), rt.interior_of_view());
@@ -180,14 +203,19 @@ fn look(rt: &NativeRuntime, ped: Entity, at: Vec3, cam: Vec3, before: Option<Pla
     let next_room = || hers.is_some_and(|h| h != 0) && rt.room_of(ped) != rt.room_of(rt.player_ped_id());
     let behind_a_wall = hidden > 0.0 && (apart || next_room());
     let door = behind_a_wall
-        .then(|| opening(cam, head, before, from_cam, |from, to| rt.reach(from, to).unwrap_or(0.0)))
+        .then(|| opening_with_motion(cam, head, before, from_cam, moved, |from, to| rt.reach(from, to).unwrap_or(0.0)))
         .flatten();
     Place { door, shut: behind_a_wall && door.is_none(), ..place(if door.is_some() { 0.0 } else { hidden }, hers, views, || is_tunnel(head, |to| met(head, to))) }
 }
 
-/// Where the shortest way from `cam` to `head` turns, `None` when no way with a single turn is found.
-/// `reach`: how far one gets from one point toward the other.
-fn opening(cam: Vec3, head: Vec3, before: Option<Place>, from_cam: bool, reach: impl Fn(Vec3, Vec3) -> f32) -> Option<Vec3> {
+fn opening_with_motion(
+    cam: Vec3,
+    head: Vec3,
+    before: Option<Place>,
+    from_cam: bool,
+    moved: bool,
+    reach: impl Fn(Vec3, Vec3) -> f32,
+) -> Option<Vec3> {
     let clear = |a: Vec3, b: Vec3| reach(a, b) >= a.dist(b) - 0.01;
     let is_way = |p: Vec3| clear(cam, p) && clear(p, head);
     let way_m = |p: Vec3| cam.dist(p) + p.dist(head);
@@ -199,31 +227,41 @@ fn opening(cam: Vec3, head: Vec3, before: Option<Place>, from_cam: bool, reach: 
     let ear = Vec3::new(cam.x, cam.y, head.z);
     // From both ends at once when the way is new or has just been lost, else in turn.
     let known = before.and_then(|b| b.door).filter(|&p| is_way(p));
-    let in_turn = known.is_some() || before.is_some_and(|b| b.shut);
-    let mut ways = Vec::new();
-    for (from, is_cam) in [(head, false), (ear, true)] {
-        if in_turn && is_cam != from_cam {
-            continue;
-        }
-        let free: [f32; FAN] = std::array::from_fn(|k| reach(from, toward(from, k as f32, FAN_M)));
-        for k in 0..FAN {
-            let next = (k + 1) % FAN;
-            // The wall ends at ray `near`, the way is free from the other one on.
-            for (near, far, side) in [(k, next, 1.0), (next, k, -1.0)] {
-                if free[far] < free[near] + BEHIND_M {
-                    continue;
-                }
-                for (past_m, aside_m) in TURNS_M {
-                    let m = free[near] + past_m;
-                    let turn = far as f32 + side * aside_m / m * FAN as f32 / TAU;
-                    let p = toward(from, turn, m);
-                    ways.push((way_m(p), p));
+    let was_shut = before.is_some_and(|b| b.shut);
+    // When stationary with a known open door or a confirmed shut room, avoid firing 72+ fan raycasts every 0.2 s.
+    let found = if !moved && (known.is_some() || was_shut) {
+        None
+    } else {
+        let in_turn = known.is_some() || was_shut;
+        let known_m = known.map(way_m).unwrap_or(f32::INFINITY);
+        let mut ways = Vec::new();
+        for (from, is_cam) in [(head, false), (ear, true)] {
+            if in_turn && is_cam != from_cam {
+                continue;
+            }
+            let free: [f32; FAN] = std::array::from_fn(|k| reach(from, toward(from, k as f32, FAN_M)));
+            for k in 0..FAN {
+                let next = (k + 1) % FAN;
+                // The wall ends at ray `near`, the way is free from the other one on.
+                for (near, far, side) in [(k, next, 1.0), (next, k, -1.0)] {
+                    if free[far] < free[near] + BEHIND_M {
+                        continue;
+                    }
+                    for (past_m, aside_m) in TURNS_M {
+                        let m = free[near] + past_m;
+                        let turn = far as f32 + side * aside_m / m * FAN as f32 / TAU;
+                        let p = toward(from, turn, m);
+                        let wm = way_m(p);
+                        if wm < known_m {
+                            ways.push((wm, p));
+                        }
+                    }
                 }
             }
         }
-    }
-    ways.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let found = ways.iter().take(TRIES).map(|w| w.1).find(|&p| is_way(p));
+        ways.sort_by(|a, b| a.0.total_cmp(&b.0));
+        ways.iter().take(TRIES).map(|w| w.1).find(|&p| is_way(p))
+    };
     let mut turn = known.into_iter().chain(found).min_by(|&a, &b| way_m(a).total_cmp(&way_m(b)))?;
     for step in STEPS_M {
         // Toward both of them, or along one of the two legs.

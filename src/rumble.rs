@@ -22,6 +22,8 @@ pub struct Rumble {
     left: f32,
     force: i32,
     finals: usize,
+    /// `true` only once `SET_CONTROL_SHAKE` has actually been called by this mod.
+    shaking: bool,
     /// Phase of the act at the last frame.
     phase: Option<AnimPhase>,
 }
@@ -41,13 +43,24 @@ impl Rumble {
             self.start(STROKE);
         }
         if self.left <= 0.0 {
+            self.shaking = false;
             return;
         }
         if rt.call_bool(native_id::IS_USING_KEYBOARD_AND_MOUSE, &[0]) {
-            return self.stop(rt);
+            // Preserve `self.phase` so a brief mouse nudge does not break the Loop->Exit finale transition,
+            // and never call `STOP_CONTROL_SHAKE` unless this mod actually started vibrating.
+            self.left = 0.0;
+            if self.shaking {
+                self.shaking = false;
+                rt.call_void(native_id::STOP_CONTROL_SHAKE, &[0]);
+            }
+            return;
         }
         let ms = (self.left.min(PIECE_SECS) * 1000.0) as u64;
-        rt.call_void(native_id::SET_CONTROL_SHAKE, &[0, ms, self.force as u64]);
+        if ms > 0 {
+            rt.call_void(native_id::SET_CONTROL_SHAKE, &[0, ms, self.force as u64]);
+            self.shaking = true;
+        }
         self.left -= dt;
     }
 
@@ -58,8 +71,9 @@ impl Rumble {
     /// The act is over, interrupted or frozen. Never cuts a vibration of the game: only while ours lasts.
     pub fn stop(&mut self, rt: &NativeRuntime) {
         self.phase = None;
-        if self.left > 0.0 {
-            self.left = 0.0;
+        self.left = 0.0;
+        if self.shaking {
+            self.shaking = false;
             rt.call_void(native_id::STOP_CONTROL_SHAKE, &[0]);
         }
     }

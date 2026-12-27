@@ -38,6 +38,15 @@ pub struct DamageWatch {
 }
 
 impl DamageWatch {
+    /// Starts watching `ped` from her current damage flags and health (ignoring earlier hits).
+    pub fn now(rt: &NativeRuntime, ped: Entity) -> Self {
+        Self {
+            baseline: Some(Self::flags(rt, ped)),
+            health: Some(rt.get_entity_health(ped)),
+            loss: 0,
+        }
+    }
+
     /// `(by a ped, by a vehicle)`: hit since the watch started.
     pub fn new_hits(&mut self, now: (bool, bool)) -> (bool, bool) {
         let before = *self.baseline.get_or_insert(now);
@@ -63,7 +72,7 @@ impl DamageWatch {
         let repeated = lost >= BLOW_MIN_HEALTH;
         let hit_ped = by_ped || (repeated && now.0);
         let hit_veh = !accept_vehicle && (by_vehicle || (repeated && now.1));
-        if hit_ped || hit_veh {
+        if (hit_ped || hit_veh) && lost > 0 {
             self.loss = lost;
         }
         (hit_ped, hit_veh)
@@ -72,6 +81,9 @@ impl DamageWatch {
     /// Everything up to now was answered: whoever watches her next only tells what follows.
     pub fn all_told(mut self, rt: &NativeRuntime, ped: Entity) -> Self {
         self.baseline = self.baseline.map(|_| Self::flags(rt, ped));
+        if self.health.is_some() {
+            self.health = Some(rt.get_entity_health(ped));
+        }
         self
     }
 
@@ -185,7 +197,7 @@ impl Alarm {
 
     /// `true` once she stood out of her pose long enough, with no reason left to.
     pub fn back_to_post(&mut self, in_pose: bool, busy: bool, dt: f32) -> bool {
-        self.idle_secs = if in_pose || busy || self.danger > Some(StreetDanger::HostileAnimal) {
+        self.idle_secs = if in_pose || busy || self.danger >= Some(StreetDanger::HostileAnimal) {
             0.0
         } else {
             self.idle_secs + dt
@@ -219,7 +231,7 @@ pub fn danger_near(
     if rt.is_explosion_near(pos, STREET_GUNFIRE_RADIUS_M) {
         return Some(StreetDanger::Explosion);
     }
-    if rt.is_gunfire_near(pos, STREET_GUNFIRE_RADIUS_M) {
+    if rt.is_bullet_near(pos, STREET_GUNFIRE_RADIUS_M) {
         return Some(StreetDanger::Gunfire);
     }
     // Aimed at his body on foot, above the roof when he drives (his car never hides him).
@@ -276,7 +288,8 @@ pub fn watch_released(
     dt: f32,
     dead: &mut Vec<(Entity, Arc<ZoneDef>)>,
 ) -> Option<(Entity, Alarm, f32)> {
-    list.retain(|w| {
+    let mut nearest: Option<(Entity, Alarm, f32)> = None;
+    list.retain_mut(|w| {
         if !rt.does_entity_exist(w.ped) {
             return false;
         }
@@ -284,18 +297,18 @@ pub fn watch_released(
             dead.push((w.ped, w.zone.clone()));
             return false;
         }
-        rt.get_entity_coords(w.ped).dist(player_pos) <= RELEASED_RADIUS_M
-    });
-    let mut nearest: Option<(Entity, Alarm, f32)> = None;
-    for w in list {
         let pos = rt.get_entity_coords(w.ped);
+        let dist = pos.dist(player_pos);
+        if dist > RELEASED_RADIUS_M {
+            return false;
+        }
         w.alarm.update(danger_near(rt, w.ped, pos, &mut w.damage, player, player_pos, los), dt);
         w.alarm.loss = w.damage.loss;
-        let dist = pos.dist(player_pos);
         if nearest.is_none_or(|(.., d)| dist < d) {
             nearest = Some((w.ped, w.alarm, dist));
         }
-    }
+        true
+    });
     nearest
 }
 
