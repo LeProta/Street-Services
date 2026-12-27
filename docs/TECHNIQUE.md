@@ -633,7 +633,7 @@ The median spoken level is −16.5 dBFS for the women's banks and −17.7 dBFS f
 
 `[voices] lip_sync` is on by default even when it is missing from the `.ini`. `PLAY_FACIAL_ANIM` (`0x5363FF121E19A357`) plays one of the game's face clips while its data in memory is replaced with the data for the line. It works standing, at the window and seated, without breaking her pose. The clip is found by its exact header and given back 1 s after the line, even if the mod is paused. If it can't be found, the mod looks 5 times, less and less often, then stops. When in doubt, the face stays as the pose has it.
 
-The clip lasts 5 s and the mouth stays closed after that (25 lines). Lip movement stops when the voice is cut. For Jason (79 lines) and Lucia (71), with the `pack` source only, the movements are those the game stores with each line, played through the same clip, one character at a time. No game file is modified.
+The clip lasts 5 s. For a longer line (182 of 2,299, 7.8 s at most), its data is rewritten after 4.5 s with the rest of the line and the clip is started again. The frames still on screen are left alone, so the mouth doesn't jump (filmed in game, standing). Lip movement stops when the voice is cut. For Jason (79 lines) and Lucia (71), with the `pack` source only, the movements are those the game stores with each line, played through the same clip, one character at a time. No game file is modified.
 
 ### Vibration
 

@@ -26,6 +26,10 @@ const LEAD_SECS: f32 = 0.22;
 const CLOSE_SECS: f32 = 0.15;
 /// The face has blended out of the clip: its bytes can change.
 const COOL_SECS: f32 = 1.0;
+/// A line longer than the clip: this long before the clip ends, it starts again with the rest of the line.
+const RELAY_SECS: f32 = 0.5;
+/// What the face still reads of the first run when the second one starts.
+const RELAY_KEEP_SECS: f32 = 0.1;
 const RETRY_SECS: f32 = 60.0;
 /// Every search reads the whole memory of the game: twice as long before each new one, and no more after this many in vain.
 const MAX_MISSES: u32 = 5;
@@ -130,8 +134,9 @@ impl Table {
         (self.head, self.sum, self.len) == (other.head, other.sum, other.len)
     }
 
-    /// The whole clip, header included, playing `line`: at rest once the line is over.
-    fn clip_of(&self, line: &[u8]) -> Vec<u8> {
+    /// The whole clip, header included, playing `line`: at rest once the line is over. `again`: it starts a second time, this
+    /// far into the line. The frames the first run is still on keep their values, so that both show the same mouth.
+    fn clip_of(&self, line: &[u8], again: Option<f32>) -> Vec<u8> {
         let last = line.len() / CURVES - 1;
         let at = |frame: usize, curve: usize| f32::from(line[frame.min(last) * CURVES + curve]) / 255.0;
         let top: [f32; CURVES] = std::array::from_fn(|c| (0..=last).map(|f| at(f, c)).fold(0.0, f32::max).max(1e-4));
@@ -143,7 +148,9 @@ impl Table {
             out.extend((if neg { -top[c] } else { 0.0 }).to_le_bytes());
         }
         for f in 0..self.frames {
-            let t = (f as f32 / CLIP_FPS + LEAD_SECS) * LINE_FPS;
+            let secs = f as f32 / CLIP_FPS;
+            let secs = secs + again.filter(|at| secs < at - RELAY_KEEP_SECS).unwrap_or(0.0);
+            let t = (secs + LEAD_SECS) * LINE_FPS;
             let (i, part) = (t as usize, t.fract());
             let closing = (1.0 - (t - last as f32) / LINE_FPS / CLOSE_SECS).clamp(0.0, 1.0);
             let mut bits = 0u128;
@@ -255,6 +262,8 @@ pub struct Lips {
     seen: u32,
     /// Whose lips move, and for how long.
     now: Option<(Entity, f32)>,
+    /// The line outlasts the clip: how long it has been playing.
+    long: Option<f32>,
     /// Until the clip gets its own bytes back.
     cooling: Option<f32>,
 }
@@ -294,16 +303,31 @@ impl Lips {
                     rt.call_void(native_id::CLEAR_FACIAL_IDLE_ANIM_OVERRIDE, &[ped.a, ped.b]);
                 }
                 self.now = None;
+                self.long = None;
                 self.cooling = Some(COOL_SECS);
+            }
+        }
+        if let (Some(at), Some(s)) = (&mut self.long, spoken) {
+            *at += dt;
+            if *at >= t.clip_secs - RELAY_SECS {
+                let at = *at;
+                self.long = None;
+                if let (Some(clip), Some(line)) = (&self.clip, t.curves_of(s))
+                    && clip.is_there(&t)
+                    && poke(clip.at, &t.clip_of(line, Some(at)))
+                {
+                    rt.call_void(native_id::PLAY_FACIAL_ANIM, &[s.ped.a, s.ped.b, u64::from(t.clip), u64::from(t.dict)]);
+                }
             }
         }
         if let Some(s) = fresh {
             self.seen = s.n;
             if let (Some(clip), Some(line)) = (&self.clip, t.curves_of(s)) {
-                if clip.is_there(&t) && poke(clip.at, &t.clip_of(line)) {
+                if clip.is_there(&t) && poke(clip.at, &t.clip_of(line, None)) {
                     rt.call_void(native_id::PLAY_FACIAL_ANIM, &[s.ped.a, s.ped.b, u64::from(t.clip), u64::from(t.dict)]);
                     let secs = (line.len() / CURVES) as f32 / LINE_FPS - LEAD_SECS + CLOSE_SECS;
-                    self.now = Some((s.ped, secs.min(t.clip_secs - 0.1)));
+                    self.long = (secs > t.clip_secs - 0.1).then_some(0.0);
+                    self.now = Some((s.ped, secs.min(2.0 * (t.clip_secs - RELAY_SECS) - RELAY_KEEP_SECS)));
                     self.cooling = None;
                 } else {
                     log_line(format_args!("lips: the clip is gone, looking for it again"));
