@@ -35,12 +35,10 @@ The mod doesn't need any other mod. Everything on screen goes through the game's
   - Regulars are never robbed or set up by an accomplice.
   - Jason and Lucia are tracked separately, and so is each district. The lasting bonus follows your best rank.
 
-### Voices and lip sync
+### Voices
 - Her lines come from an external voice pack (`street_services\voices\`). An `s_f_y_hooker_*` bank is picked to match her model, and each voice has its own bank of cries. She never uses the game's native voices.
-- Jason and Lucia answer with WAV files extracted from the game (`player_jason\`, `player_lucia\`). You can filter their lines with a whitelist or blacklist while the game is running.
 - Voices are positioned in 3D: they fade with distance, pan with the camera, and sound muffled from outside a closed car.
 - With `[voices] acoustics`, her voice also loses its highs behind a wall or far away, and echoes in rooms and tunnels. The settings come from measurements of the game's own pedestrians.
-- Her lips, Jason's and Lucia's move with the lines, using one of the game's face clips (`lips.bin`).
 - The controller vibrates during the oral service and at the end of every service (`pad_rumble`).
 
 ### Reactions and police
@@ -88,7 +86,7 @@ Files used by the mod:
 | `mods\*.ini.default` | Default values of the installed version, used to tell your changes apart during an update. Don't edit |
 | `mods\*.ini.bak` | The file as it was before the last update. For the reputation file, the last backup |
 | `mods\street_services\animations\` | Animation clips (`.zcd`) |
-| `mods\street_services\voices\` | Voice pack, Jason's and Lucia's lines, and `lips.bin` |
+| `mods\street_services\voices\` | Voice pack |
 | `logs\street-services.log` | Mod log, started over at each launch. `debug_log = true` adds more detail |
 
 ## Building
@@ -147,7 +145,7 @@ When you update the mod, the next launch adds new options and new defaults to `s
 | `[risks]` | Chance of a mugging (`ambush_chance`), of her being an accomplice (`accomplice_chance`) and of theft (`pickpocket_chance`), see below |
 | `[police]` | `mode` (`off` / `realistic`), alert distances, witnesses, shocking event types, hostile animals, extra police models |
 | `[ambience]` | Car rocking, controller vibration, cabin light, headlights |
-| `[voices]` | Volume, lip sync, cries, muffling, acoustics, source of Jason's and Lucia's voices, whitelist/blacklist, folders |
+| `[voices]` | Volume, cries, muffling, acoustics, folders |
 | `[controls]` | Keys, controller actions, blocked actions, horn debounce |
 | `[advanced]` | `experimental_scripted_anim`, `manifest_path`, `low_vehicle_max_roof`, `camera_rot_units` (`auto`, `degrees`, `radians`) |
 | `[zone.<name>]` | Custom zone: `name`, `tier`, `x`, `y`, `radius`, `spawn_weight`, `require_vip_vehicle` (sports or luxury car only, on by default for the VIP tier) |
@@ -159,13 +157,11 @@ Risks by district:
 
 Voices:
 - `enabled` turns the voice pack on. If the pack is missing or her model is unknown, she stays silent and the log says why.
-- `player_voice_source` can be `pack` (default, WAV files extracted from the game), `native` (the game's own speech call, which refuses most lines) or `off`.
 - `acoustics = true` is the default even if the key is missing from the file.
   - A wall between her and the camera muffles her voice when one of them is indoors. If an open door connects them, her voice comes from the door instead.
   - The corner of a building changes almost nothing. Rooms and tunnels echo, and highs drop a little with distance.
   - Left/right separation is as strong as in the game.
-  - Set it to `false` for the older, simpler sound. Jason's and Lucia's voices are not affected. Measurements are in `docs/TECHNIQUE.md`.
-- `player_voice_whitelist` and `player_voice_blacklist` filter Jason's and Lucia's lines while the game is running.
+  - Set it to `false` for the older, simpler sound. Measurements are in `docs/TECHNIQUE.md`.
 
 With `jason_only = true` (default), encounters are paused while you play as Lucia. Set it to `false` and they work with her too, but the driver's `_male` clips are never played on her.
 
@@ -189,7 +185,7 @@ Main modules in `src/`:
 | `zones.rs` | Leonida districts, base prices, hours and weather |
 | `npc_spawn.rs`, `spots.rs` | Asynchronous spawning and choice of spots |
 | `vehicle_interaction.rs` | Encounter state machine, vehicle classes, quiet places, police tension |
-| `dialogues.rs`, `voice_pack.rs`, `voice_stream.rs`, `listener.rs`, `acoustics.rs`, `lips.rs` | Lines, voice pack, audio playback, 3D sound, walls and echo, lip sync |
+| `dialogues.rs`, `voice_pack.rs`, `voice_stream.rs`, `listener.rs`, `acoustics.rs` | Lines, voice pack, audio playback, 3D sound, walls and echo |
 | `anim_bridge.rs`, `clips.rs`, `walk.rs`, `held.rs`, `camera_fp.rs` | Animations and clip loading, walking, held objects, window shot |
 | `street_watch.rs`, `world_watch.rs`, `events.rs`, `rumble.rs` | Street reactions, police and witnesses, muggings, vibration |
 | `economy.rs`, `reputation.rs`, `prompts.rs` | Wallet and prices, reputation, native prompts |
