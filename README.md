@@ -202,12 +202,7 @@ Main modules in `src/`:
 - Only one build of the game works, since the RVAs and fingerprints are specific to it.
 - Without the voice pack, the women are silent.
 - Without the clips in `street_services\animations\`, the game's normal seated pose is used.
-- At the end of Standard and Deluxe, her right knee still brushes the driver's thigh for about 0.15 s as she moves back to her seat.
-- Lip sync uses a 5 s face clip. On longer lines the mouth stays closed after that.
-- Vibration was measured with a virtual controller. Nobody has checked how it feels on a real one.
 - The voice pack and the clips are only in the release zip, not in the source.
-- 3 of the 23 built-in districts have no usable spot: Port Gellhorn, The Thirsty Wolf and Salton. Nobody spawns there unless you add a custom zone over valid spots. The other 20 have between 1 (High Life & Annabelle Hotels) and 32 (Stockyard), 158 in range in total, none within 10 m of a bus stop.
-- Little Cuba, Capri and the 11 spots accepted by position (5 of them in a parking lot) haven't been tried in game with the mod yet.
 
 ## Documentation
 
