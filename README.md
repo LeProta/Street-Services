@@ -64,14 +64,15 @@ The mod doesn't need any other mod. Everything on screen goes through the game's
 
 The native IDs, RVAs and binary fingerprints were only checked against that one build. Any other build is not supported.
 
-The voice pack (`street_services\voices\`) and the animation clips are not in this repository. You have to generate or extract them from your own copy.
+The voice pack (`street_services\voices\`) and the animation clips are not in this repository. They come with the DLL in `street_services.zip`, on the [Releases](https://github.com/LeProta/Street-Services/releases) page.
 
 ## Installation
 
-1. Take [`dist/street_services.dll`](dist/street_services.dll), or build it (see below).
-2. Copy it to your `mods\` folder (`play\mods\` in the paths below).
-3. Start the game. The mod creates `street_services.ini` with the default settings.
-4. If you have the animations and voices, put the `street_services\` folder next to the DLL. The mod will then create `street_services_anims.ini` as well.
+1. Download `street_services.zip` from the [latest release](https://github.com/LeProta/Street-Services/releases/latest).
+2. Extract `street_services.dll` and the `street_services\` folder to your `mods\` folder (`play\mods\` in the paths below).
+3. Start the game. The mod creates `street_services.ini` and `street_services_anims.ini` with the default settings.
+
+To update, overwrite both. Your settings and reputation are kept.
 
 Add it as a normal mod, not as a script hook. If your loader keeps mods somewhere else, copy the DLL there: settings, reputation and `street_services\` always sit next to the DLL. The log goes to `logs\` above a `mods\` folder, otherwise next to the DLL.
 
@@ -204,7 +205,7 @@ Main modules in `src/`:
 - At the end of Standard and Deluxe, her right knee still brushes the driver's thigh for about 0.15 s as she moves back to her seat.
 - Lip sync uses a 5 s face clip. On longer lines the mouth stays closed after that.
 - Vibration was measured with a virtual controller. Nobody has checked how it feels on a real one.
-- The voice pack and the clips are not distributed here.
+- The voice pack and the clips are only in the release zip, not in the source.
 - 3 of the 23 built-in districts have no usable spot: Port Gellhorn, The Thirsty Wolf and Salton. Nobody spawns there unless you add a custom zone over valid spots. The other 20 have between 1 (High Life & Annabelle Hotels) and 32 (Stockyard), 158 in range in total, none within 10 m of a bus stop.
 - Little Cuba, Capri and the 11 spots accepted by position (5 of them in a parking lot) haven't been tried in game with the mod yet.
 
