@@ -215,6 +215,6 @@ Main modules in `src/`:
 
 ## License
 
-All rights reserved. The code is public so it can be read, not reused. You may not copy, modify, redistribute or reuse any part of it, in any form, without written permission. See [`LICENSE`](LICENSE).
+All rights reserved. You may download the official release and play with it, for personal use. The code is public so it can be read, not reused. Apart from that, you may not copy, modify, redistribute or reuse any part of it, in any form, without written permission. See [`LICENSE`](LICENSE).
 
 Clip loading (`src/clips.rs`) follows the method used by [vicerpf-modloader](https://github.com/0x000NULL/vicerpf-modloader), which stays under its own MIT license. See [`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md).

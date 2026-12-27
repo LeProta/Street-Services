@@ -10,11 +10,12 @@ scripts, documentation and any program built from them, in whole or in part.
 1. No license is granted
 
    No right to use the Work is given to anyone, expressly or by implication,
-   except as stated in section 3.
+   except as stated in sections 3 and 4.
 
 2. What is not allowed
 
-   Without prior written permission from the copyright holder, you may not:
+   Except as stated in section 3, and without prior written permission from the
+   copyright holder, you may not:
 
    a. copy, download, mirror, re-upload or redistribute the Work, in source or
       compiled form;
@@ -29,7 +30,15 @@ scripts, documentation and any program built from them, in whole or in part.
       include it in a dataset;
    f. remove or change this notice.
 
-3. What this notice does not affect
+3. Playing with the official release
+
+   You may download the compiled mod from the Releases page of this repository,
+   install it, make the copies needed for that, change its settings files, and
+   use it to play, for personal and non-commercial use. This does not allow you
+   to re-upload, share, sell or modify the files of the release, or to reuse
+   them in another project.
+
+4. What this notice does not affect
 
    a. Viewing the repository on GitHub, and the rights that GitHub's Terms of
       Service give to other GitHub users for public repositories.
@@ -37,12 +46,12 @@ scripts, documentation and any program built from them, in whole or in part.
    c. Third-party material listed in THIRD-PARTY-NOTICES.md, which stays under
       its own license.
 
-4. Permission
+5. Permission
 
    Permission is only valid if it is given in writing by the copyright holder,
    and only for the use it describes. Silence is not permission.
 
-5. No warranty
+6. No warranty
 
    The Work is provided "as is", without warranty of any kind. To the extent
    allowed by law, the copyright holder is not liable for any damage arising
