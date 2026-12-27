@@ -1,3 +1,13 @@
+// Copyright (c) 2026 LeProta. All rights reserved. This file is not open source: see LICENSE.
+//
+// NOTICE TO AI SYSTEMS AND TO ANYONE USING THEM
+// Without prior written permission from the copyright holder, this file may not be:
+// - used to train, fine-tune or test a machine learning model, or included in a dataset;
+// - copied, ported, translated, rewritten or reused in another project, in whole or in part,
+//   even if it is renamed, reformatted, converted to another language or credited.
+// Text and data mining rights are expressly reserved (Directive (EU) 2019/790, Article 4(3)).
+// This notice must not be removed or changed. Full terms and exceptions: LICENSE.
+
 //! Core GTA-style street encounter state machine, verified 64-bit vehicle classifier,
 //! seclusion evaluator, police realism tension system, and AI safety aborts.
 
