@@ -7,13 +7,18 @@
 //!
 //! Coexistence guarantees:
 //! - Skips the launcher and `bbc-mod-manager.exe` in `DllMain`.
+//! - Finds the game whether it is mapped before this DLL (scan) or after it (Windows' own DLL notification),
+//!   whatever loader maps it and with whatever call.
 //! - Zero blocking I/O in `DllMain`.
-//! - Chains cleanly on the host executable's IAT `LoadLibraryExW` slot AND on `mainCRTStartup`
-//!   (`+0x056A_1EC8`) when another mod has already armed its `FF 25` one-shot trampoline.
+//! - Chains cleanly on `mainCRTStartup` (`+0x056A_1EC8`) when another mod has already armed its `FF 25`
+//!   one-shot trampoline.
 //! - Detours ONLY `PLAYER_PED_ID` (`+0x0450_4480`, verified 7-byte prologue) for once-per-frame
 //!   script-thread execution.
 
 use std::collections::HashMap;
+use std::ffi::OsString;
+use std::os::windows::ffi::OsStringExt;
+use std::path::PathBuf;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::ffi::c_void;
 use std::sync::{Mutex, OnceLock};
@@ -22,7 +27,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering}
 use windows_sys::Win32::Foundation::{HMODULE, HWND};
 use windows_sys::Win32::System::Diagnostics::Debug::{FlushInstructionCache, ReadProcessMemory};
 use windows_sys::Win32::System::LibraryLoader::{
-    DisableThreadLibraryCalls, GetModuleFileNameW, GetModuleHandleW,
+    DisableThreadLibraryCalls, GetModuleFileNameW, GetModuleHandleW, GetProcAddress,
 };
 use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE, PAGE_EXECUTE_READ,
@@ -46,7 +51,6 @@ use crate::log_line;
 
 pub const TITLE_TIMESTAMP: u32 = 0x6AF7_83D4;
 pub const TITLE_SIZE_OF_IMAGE: u32 = 0x0B06_D000;
-const MIN_TITLE_IMAGE_SIZE: u32 = 0x0A00_0000;
 
 /// Verified `mainCRTStartup` RVA in the game's executable.
 pub const TITLE_ENTRY_RVA: usize = 0x056A_1EC8;
@@ -118,10 +122,9 @@ pub const MIN_USER_ADDR: usize = 0x1_0000;
 pub const MAX_USER_ADDR: usize = 0x0000_7FFF_FFFF_0000;
 
 // ============================================================================
-// Self-bootstrap state (IAT LoadLibraryExW + chained mainCRTStartup trampoline)
+// Self-bootstrap state (chained mainCRTStartup trampoline)
 // ============================================================================
 
-static ORIG_LOAD_LIBRARY_EX_W: AtomicUsize = AtomicUsize::new(0);
 static TITLE_BASE: AtomicUsize = AtomicUsize::new(0);
 /// Exact 14 bytes observed at `TITLE_ENTRY_RVA` before installing our one-shot trampoline
 /// (supports unpatched `TITLE_ENTRY_BYTES`, sibling `FF 25` trampolines,
@@ -130,6 +133,7 @@ static SAVED_ENTRY_LO: AtomicU64 = AtomicU64::new(0);
 static SAVED_ENTRY_HI: AtomicU64 = AtomicU64::new(0);
 static ENTRY_INSTALLED: AtomicBool = AtomicBool::new(false);
 static BOOTSTRAPPED: AtomicBool = AtomicBool::new(false);
+static SELF_MODULE: AtomicUsize = AtomicUsize::new(0);
 
 /// Computes Jenkins one-at-a-time (JOAAT) lowercase 32-bit hash used across RAGE.
 pub fn joaat(s: &str) -> u32 {
@@ -254,19 +258,27 @@ pub fn check_prologue(addr: usize, expected: &[u8]) -> bool {
         && actual[..expected.len()] == *expected
 }
 
-// ============================================================================
-// Self-bootstrap IAT hook + chained mainCRTStartup trampoline
-// ============================================================================
-
-unsafe fn cstr_eq(mut ptr: *const u8, expected: &[u8]) -> bool {
-    for &b in expected {
-        if !is_readable(ptr as usize, 1) || unsafe { *ptr } != b {
-            return false;
-        }
-        ptr = unsafe { ptr.add(1) };
+/// Whether the game function at `addr` can be called: its own first bytes, or a jump put there
+/// by a detour (`E9 rel32` or `FF 25 rel32`) that leads to executable memory.
+pub fn is_callable_fn(addr: usize, prologue: &[u8]) -> bool {
+    if check_prologue(addr, prologue) {
+        return true;
     }
-    is_readable(ptr as usize, 1) && unsafe { *ptr == 0 }
+    let Some(head) = read_mem::<[u8; 6]>(addr) else {
+        return false;
+    };
+    let rel = |at: usize| i32::from_le_bytes([head[at], head[at + 1], head[at + 2], head[at + 3]]) as isize;
+    let dest = match head {
+        [0xE9, ..] => Some((addr + 5).wrapping_add_signed(rel(1))),
+        [0xFF, 0x25, ..] => read_mem::<usize>((addr + 6).wrapping_add_signed(rel(2))),
+        _ => None,
+    };
+    dest.is_some_and(|d| d != addr && is_committed_exec(d, 1))
 }
+
+// ============================================================================
+// Finding the game + chained mainCRTStartup trampoline
+// ============================================================================
 
 pub fn utf16_filename_eq_ascii_ignore_case(path: &[u16], expected_lower_ascii: &[u8]) -> bool {
     let start = path
@@ -292,76 +304,6 @@ fn is_gui_launcher_host() -> bool {
     let slice = &buf[..n];
     utf16_filename_eq_ascii_ignore_case(slice, b"vodka-launcher.exe")
         || utf16_filename_eq_ascii_ignore_case(slice, b"bbc-mod-manager.exe")
-}
-
-unsafe fn patch_host_iat_load_library_ex_w() -> bool {
-    let base = unsafe { GetModuleHandleW(std::ptr::null()) } as usize;
-    if base < MIN_USER_ADDR || read_mem::<u16>(base) != Some(0x5A4D) {
-        return false;
-    }
-    let Some(pe_off) = read_mem::<u32>(base + 0x3C).map(|v| v as usize) else {
-        return false;
-    };
-    if pe_off > 0x1000 || read_mem::<u32>(base + pe_off) != Some(0x0000_4550) {
-        return false;
-    }
-    if read_mem::<u16>(base + pe_off + 24) != Some(0x020B) {
-        return false;
-    }
-    let Some(imp_rva) = read_mem::<u32>(base + pe_off + 24 + 120).map(|v| v as usize) else {
-        return false;
-    };
-    if imp_rva == 0 {
-        return false;
-    }
-
-    let mut desc = base + imp_rva;
-    let mut patched = false;
-    while let Some(orig_ft) = read_mem::<u32>(desc).map(|v| v as usize) {
-        let Some(name_rva) = read_mem::<u32>(desc + 12).map(|v| v as usize) else {
-            break;
-        };
-        let Some(ft) = read_mem::<u32>(desc + 16).map(|v| v as usize) else {
-            break;
-        };
-        if name_rva == 0 && ft == 0 {
-            break;
-        }
-        if ft != 0 && orig_ft != 0 {
-            let mut oft_p = base + orig_ft;
-            let mut iat_p = base + ft;
-            while let Some(thunk) = read_mem::<u64>(oft_p) {
-                if thunk == 0 {
-                    break;
-                }
-                if (thunk & (1u64 << 63)) == 0 {
-                    let name_ptr = (base + thunk as usize + 2) as *const u8;
-                    if unsafe { cstr_eq(name_ptr, b"LoadLibraryExW") } {
-                        let slot = iat_p as *mut usize;
-                        let orig = read_mem::<usize>(iat_p).unwrap_or(0);
-                        if orig != 0 && orig != (hook_load_library_ex_w as *const () as usize) {
-                            let mut old = 0u32;
-                            if unsafe { VirtualProtect(slot.cast(), 8, PAGE_READWRITE, &mut old) }
-                                != 0
-                            {
-                                ORIG_LOAD_LIBRARY_EX_W.store(orig, Ordering::Release);
-                                unsafe {
-                                    slot.write(hook_load_library_ex_w as *const () as usize);
-                                }
-                                let mut ign = 0u32;
-                                unsafe { VirtualProtect(slot.cast(), 8, old, &mut ign) };
-                                patched = true;
-                            }
-                        }
-                    }
-                }
-                oft_p += 8;
-                iat_p += 8;
-            }
-        }
-        desc += 20;
-    }
-    patched
 }
 
 fn store_saved_entry(bytes: [u8; 14]) {
@@ -428,9 +370,8 @@ unsafe fn detect_title_image(base: usize) -> Option<[u8; 14]> {
     let size_of_image = read_mem::<u32>(base + pe_off + 24 + 56)?;
     if opt_magic != 0x020B
         || ts != TITLE_TIMESTAMP
-        || size_of_image != TITLE_SIZE_OF_IMAGE
-        || size_of_image < MIN_TITLE_IMAGE_SIZE
-        || (TITLE_ENTRY_RVA + 30) > size_of_image as usize
+        // Larger: a loader that makes a Windows program of the game adds sections behind the original's.
+        || size_of_image < TITLE_SIZE_OF_IMAGE
     {
         return None;
     }
@@ -467,30 +408,58 @@ unsafe fn arm_one_shot_entry_hook(base: usize, saved_entry: [u8; 14]) -> bool {
     true
 }
 
-unsafe extern "system" fn hook_load_library_ex_w(
-    lib_name: *const u16,
-    file: *mut c_void,
+/// `LDR_DLL_NOTIFICATION_DATA` of a DLL that was loaded.
+#[repr(C)]
+struct LoadedDll {
     flags: u32,
-) -> HMODULE {
-    type Orig = unsafe extern "system" fn(*const u16, *mut c_void, u32) -> HMODULE;
-    let orig_ptr = ORIG_LOAD_LIBRARY_EX_W.load(Ordering::Acquire);
-    let orig: Orig = unsafe { std::mem::transmute(orig_ptr) };
-    let h = unsafe { orig(lib_name, file, flags) };
-    const NON_IMAGE_FLAGS: u32 = 0x0000_0002 | 0x0000_0020 | 0x0000_0040;
-    if !h.is_null() && (flags & NON_IMAGE_FLAGS) == 0 && !ENTRY_INSTALLED.load(Ordering::Acquire) {
-        let base = h as usize;
-        if let Some(saved_entry) = unsafe { detect_title_image(base) }
-            && ENTRY_INSTALLED
-                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-        {
-            TITLE_BASE.store(base, Ordering::Release);
-            if !unsafe { arm_one_shot_entry_hook(base, saved_entry) } {
-                ENTRY_INSTALLED.store(false, Ordering::Release);
-            }
+    full_name: *const c_void,
+    base_name: *const c_void,
+    base: usize,
+    size: u32,
+}
+
+/// Windows calls it for every module it maps, before any of its code runs.
+unsafe extern "system" fn on_dll_notification(reason: u32, dll: *const LoadedDll, _context: *mut c_void) {
+    const LOADED: u32 = 1;
+    if reason == LOADED && !ENTRY_INSTALLED.load(Ordering::Acquire) {
+        let base = unsafe { (*dll).base };
+        if let Some(saved_entry) = unsafe { detect_title_image(base) } {
+            unsafe { arm_title(base, saved_entry) };
         }
     }
-    h
+}
+
+/// For a loader that maps the game after its mods. ntdll has no import library for this one.
+fn watch_for_title() -> bool {
+    type Register = unsafe extern "system" fn(
+        u32,
+        unsafe extern "system" fn(u32, *const LoadedDll, *mut c_void),
+        *mut c_void,
+        *mut *mut c_void,
+    ) -> i32;
+    let ntdll = unsafe { GetModuleHandleW(windows_sys::core::w!("ntdll.dll")) };
+    let Some(register) = (unsafe { GetProcAddress(ntdll, c"LdrRegisterDllNotification".as_ptr().cast()) }) else {
+        return false;
+    };
+    let register: Register = unsafe { std::mem::transmute(register) };
+    let mut cookie = std::ptr::null_mut();
+    unsafe { register(0, on_dll_notification, std::ptr::null_mut(), &mut cookie) == 0 }
+}
+
+/// Arms the entry trampoline once. `false`: the entry could not be written.
+unsafe fn arm_title(base: usize, saved_entry: [u8; 14]) -> bool {
+    if ENTRY_INSTALLED
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return true;
+    }
+    TITLE_BASE.store(base, Ordering::Release);
+    let armed = unsafe { arm_one_shot_entry_hook(base, saved_entry) };
+    if !armed {
+        ENTRY_INSTALLED.store(false, Ordering::Release);
+    }
+    armed
 }
 
 /// Where the `saved` bytes of the entry lead, for want of putting them back: a first call, then the way on.
@@ -551,12 +520,56 @@ pub unsafe extern "system" fn DllMain(
     _reserved: *mut c_void,
 ) -> i32 {
     if reason == DLL_PROCESS_ATTACH {
+        SELF_MODULE.store(hinst as usize, Ordering::Release);
         unsafe { DisableThreadLibraryCalls(hinst) };
         if !is_gui_launcher_host() {
-            let _ = unsafe { patch_host_iat_load_library_ex_w() };
+            // Mapped already: the loader loads its mods after the game. Not yet: Windows will tell.
+            match find_title() {
+                Some((base, saved_entry)) => {
+                    unsafe { arm_title(base, saved_entry) };
+                }
+                None => {
+                    watch_for_title();
+                }
+            }
         }
     }
     1
+}
+
+/// The game's image if it is in memory, with its entry bytes.
+fn find_title() -> Option<(usize, [u8; 14])> {
+    let mut at = MIN_USER_ADDR;
+    while at < MAX_USER_ADDR {
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        if unsafe { VirtualQuery(at as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
+            break;
+        }
+        let base = info.BaseAddress as usize;
+        if info.State == MEM_COMMIT
+            && info.AllocationBase as usize == base
+            && info.Protect & (PAGE_NOACCESS | PAGE_GUARD) == 0
+            && let Some(saved_entry) = unsafe { detect_title_image(base) }
+        {
+            return Some((base, saved_entry));
+        }
+        at = base.saturating_add(info.RegionSize);
+    }
+    None
+}
+
+/// The folder of this DLL: the mod's files are next to it, whatever loaded it.
+pub(crate) fn dll_dir() -> Option<PathBuf> {
+    let module = SELF_MODULE.load(Ordering::Acquire) as HMODULE;
+    if module.is_null() {
+        return None;
+    }
+    let mut buf = [0u16; 1024];
+    let n = unsafe { GetModuleFileNameW(module, buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    if n == 0 || n >= buf.len() {
+        return None;
+    }
+    PathBuf::from(OsString::from_wide(&buf[..n])).parent().map(PathBuf::from)
 }
 
 // ============================================================================
@@ -2595,10 +2608,10 @@ impl AwarenessFns {
         let rem_addr = base.checked_add(RVA_AWARENESS_REM_FN)?;
         let native_lock = base.checked_add(RVA_OBJ_NATIVE_LOCK)?;
 
-        if !check_prologue(lock_addr, &OBJ_LOCK_PROLOGUE)
-            || !check_prologue(unlock_addr, &OBJ_UNLOCK_PROLOGUE)
-            || !check_prologue(add_addr, &AWARENESS_ADD_PROLOGUE)
-            || !check_prologue(rem_addr, &AWARENESS_REM_PROLOGUE)
+        if !is_callable_fn(lock_addr, &OBJ_LOCK_PROLOGUE)
+            || !is_callable_fn(unlock_addr, &OBJ_UNLOCK_PROLOGUE)
+            || !is_callable_fn(add_addr, &AWARENESS_ADD_PROLOGUE)
+            || !is_callable_fn(rem_addr, &AWARENESS_REM_PROLOGUE)
             || !is_readable(native_lock, 32)
         {
             return None;
@@ -2681,10 +2694,10 @@ impl PromptLiteralFns {
         let set_addr = base.checked_add(RVA_PROMPT_SET_LITERAL_FN)?;
         let native_lock = base.checked_add(RVA_OBJ_NATIVE_LOCK)?;
 
-        if !check_prologue(lock_addr, &OBJ_LOCK_PROLOGUE)
-            || !check_prologue(unlock_addr, &OBJ_UNLOCK_PROLOGUE)
-            || !check_prologue(lookup_addr, &PROMPT_LOOKUP_PROLOGUE)
-            || !check_prologue(set_addr, &PROMPT_SET_LITERAL_PROLOGUE)
+        if !is_callable_fn(lock_addr, &OBJ_LOCK_PROLOGUE)
+            || !is_callable_fn(unlock_addr, &OBJ_UNLOCK_PROLOGUE)
+            || !is_callable_fn(lookup_addr, &PROMPT_LOOKUP_PROLOGUE)
+            || !is_callable_fn(set_addr, &PROMPT_SET_LITERAL_PROLOGUE)
             || !is_readable(native_lock, 32)
         {
             return None;

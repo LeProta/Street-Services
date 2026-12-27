@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::bootstrap::{
-    Entity, MIN_USER_ADDR, NativeRuntime, TITLE_SIZE_OF_IMAGE, Vec3, check_prologue, is_committed_exec, is_readable,
+    Entity, MIN_USER_ADDR, NativeRuntime, TITLE_SIZE_OF_IMAGE, Vec3, check_prologue, is_callable_fn, is_committed_exec, is_readable,
     native_id, read_mem, scan_nearby_peds, scan_nearby_peds_matching, scan_nearby_vehicles_matching,
 };
 use crate::config::Config;
@@ -846,8 +846,8 @@ impl NpcSpawner {
         let pin_addr = base.checked_add(RVA_TASK_PIN)?;
         let unpin_addr = base.checked_add(RVA_TASK_UNPIN)?;
         let ok = *self.pin_verified.get_or_insert_with(|| {
-            let valid = check_prologue(pin_addr, &PIN_PROLOGUE)
-                && check_prologue(unpin_addr, &UNPIN_PROLOGUE);
+            let valid = is_callable_fn(pin_addr, &PIN_PROLOGUE)
+                && is_callable_fn(unpin_addr, &UNPIN_PROLOGUE);
             if !valid {
                 log_line(format_args!(
                     "npc_spawn: pin/unpin prologue mismatch; async ped spawning disabled safely"

@@ -8,7 +8,7 @@ These are the working notes behind `street_services.dll`, a native street encoun
 
 | Module | What it does |
 |---|---|
-| `src/bootstrap.rs` | `DllMain` with no blocking I/O (skips the launcher), `LoadLibraryExW` IAT patch, chainable one-shot trampoline on `mainCRTStartup` (`+0x056A_1EC8`), x64 detour engine that checks memory with `VirtualQuery` and verifies prologues, native scanner over `.pdata`/`.text` (6,820 handlers), script thread chosen through a `PLAYER_PED_ID` detour (`+0x0450_4480`), UTF-8 text for native prompts (`+0x029E_8D30` / `+0x056C_66E0`), read-only scan of the entity pools |
+| `src/bootstrap.rs` | `DllMain` with no blocking I/O (skips the launcher), finds the game by a scan or a DLL notification, chainable one-shot trampoline on `mainCRTStartup` (`+0x056A_1EC8`), x64 detour engine that checks memory with `VirtualQuery` and verifies prologues, native scanner over `.pdata`/`.text` (6,820 handlers), script thread chosen through a `PLAYER_PED_ID` detour (`+0x0450_4480`), UTF-8 text for native prompts (`+0x029E_8D30` / `+0x056C_66E0`), read-only scan of the entity pools |
 | `src/config.rs` | INI parser with no dependency. Reloads `play\mods\street_services.ini` when its `mtime` changes (checked every 2 s). Custom zones `[zone.<id>]` |
 | `src/zones.rs` | 23 real Leonida districts from the game's own coordinates (`LowTier`, `NightlifeMid`, `UpscaleVip`), opening hours across midnight (`21:00–05:00`), weather (`GET_RAIN_LEVEL` plus the `weather.xml` hashes) |
 | `src/npc_spawn.rs` | Non-blocking spawn with `CREATE_PED_ASYNC`, `pin`/`unpin`, `SET_ENTITY_VISIBLE`, female models per district tier, street idle scenarios. The game's TLS block is searched among those of the thread: it is the one that leads to a script program. `_tls_index` can't be used for this because the loader sets it to 0 |
@@ -52,9 +52,22 @@ Only the build with these hashes is supported. Everything below was checked on i
 
 ## Compatibility
 
+### How the game is found
+
+Loaders differ in when they load mods, so `DllMain` covers both orders and arms the same trampoline on `mainCRTStartup`:
+
+- the game is already mapped when the mod loads: one scan of the address space for its header;
+- the game is mapped after the mod: `LdrRegisterDllNotification`. Windows reports every module it maps, whatever call was used, before any of its code runs.
+
+The image is recognised by its PE timestamp and the bytes at its entry point. It may be larger than the original, because some loaders add sections behind the game's.
+
+Both orders were checked in game up to the title screen, and on the real game image alone with two other native mods loaded before and after. A loader that copies the game into memory without Windows' own loader, after its mods, is not covered.
+
 ### Other native mods
 
 `bootstrap.rs` saves the 14 bytes it finds at `mainCRTStartup` (`+0x056A_1EC8`) and restores exactly those. That chains an `FF 25` trampoline as well as a MinHook `E9 rel32` detour (`vicerpf_mods.dll`, through `LdrRegisterDllNotification`).
+
+Loaders may replace some of the game's functions, such as its locks. Where the mod only calls a function, it accepts the original first bytes or a jump (`E9 rel32` or `FF 25`) that leads to executable memory. Any other bytes switch that feature off.
 
 ### Clip loading (`src/clips.rs`)
 

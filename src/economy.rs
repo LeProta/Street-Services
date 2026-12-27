@@ -9,7 +9,7 @@
 //! - `USE_REASON`:      `0x518E_5C1C` (inventory item consume reason)
 
 use crate::bootstrap::{
-    Entity, MIN_USER_ADDR, NativeRuntime, check_prologue, is_readable, native_id, read_mem,
+    Entity, MIN_USER_ADDR, NativeRuntime, is_callable_fn, is_readable, native_id, read_mem,
 };
 use crate::dialogues::GameLang;
 use crate::vehicle_interaction::VehicleTier;
@@ -269,11 +269,11 @@ pub fn charge_wallet_cash(rt: &NativeRuntime, player_ped: Entity, amount: i64) -
 
     let base = rt.base();
     let inv_fn_addr = match base.checked_add(RVA_LOCAL_INVENTORY) {
-        Some(a) if check_prologue(a, &LOCAL_INVENTORY_PROLOGUE) => a,
+        Some(a) if is_callable_fn(a, &LOCAL_INVENTORY_PROLOGUE) => a,
         _ => return PaymentOutcome::Unavailable,
     };
     let pay_out_addr = match base.checked_add(RVA_PAY_OUT) {
-        Some(a) if check_prologue(a, &PAY_OUT_PROLOGUE) => a,
+        Some(a) if is_callable_fn(a, &PAY_OUT_PROLOGUE) => a,
         _ => return PaymentOutcome::Unavailable,
     };
     let no_tx_addr = match base.checked_add(RVA_NO_TRANSACTION) {
@@ -326,8 +326,8 @@ pub fn charge_wallet_cash(rt: &NativeRuntime, player_ped: Entity, amount: i64) -
 /// The game's own pay-in is present (else the loot stays on her).
 pub fn can_credit_wallet(rt: &NativeRuntime) -> bool {
     let base = rt.base();
-    check_prologue(base + RVA_PAY_CREDIT, &PAY_CREDIT_PROLOGUE)
-        && check_prologue(base + RVA_LOCAL_INVENTORY, &LOCAL_INVENTORY_PROLOGUE)
+    is_callable_fn(base + RVA_PAY_CREDIT, &PAY_CREDIT_PROLOGUE)
+        && is_callable_fn(base + RVA_LOCAL_INVENTORY, &LOCAL_INVENTORY_PROLOGUE)
         && is_readable(base + RVA_NO_TRANSACTION, 4)
 }
 

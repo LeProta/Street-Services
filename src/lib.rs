@@ -1,7 +1,7 @@
 //! Standalone native DLL (`street_services.dll`) for the game.
 //!
 //! Architecture modules:
-//! - `bootstrap`           : IAT `LoadLibraryExW` + chained one-shot `mainCRTStartup` trampoline,
+//! - `bootstrap`           : Finds the game (scan, DLL notification) + chained one-shot `mainCRTStartup` trampoline,
 //!   `VirtualQuery` guards, detour engine, `.pdata`/`.text` native scanner,
 //!   script-thread tick hook (`PLAYER_PED_ID`), prompt literal bridge, pool scanner.
 //! - `config`              : Hot-reloadable `play\mods\street_services.ini`.
@@ -375,20 +375,18 @@ pub(crate) fn log_once(tag: u64, msg: std::fmt::Arguments<'_>) {
     log_line(msg);
 }
 
+/// Where the settings, the client memory and `street_services\` are: next to the DLL.
+fn mods_dir_of(root: &std::path::Path) -> PathBuf {
+    bootstrap::dll_dir().unwrap_or_else(|| root.join("mods"))
+}
+
+/// Where `logs\` goes: above a `mods\` folder, else next to the DLL.
 fn install_root_dir() -> PathBuf {
-    std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(PathBuf::from))
-        .map(|d| {
-            if d.file_name()
-                .is_some_and(|n| n.eq_ignore_ascii_case("bin"))
-            {
-                d.parent().map(PathBuf::from).unwrap_or(d)
-            } else {
-                d
-            }
-        })
-        .unwrap_or_else(|| PathBuf::from("."))
+    let dir = bootstrap::dll_dir().unwrap_or_else(|| PathBuf::from("mods"));
+    match dir.parent() {
+        Some(parent) if dir.file_name().is_some_and(|n| n.eq_ignore_ascii_case("mods")) => parent.to_path_buf(),
+        _ => dir,
+    }
 }
 
 fn init_logging(root: &std::path::Path) {
@@ -508,7 +506,7 @@ struct ModState {
 
 impl ModState {
     fn new(root: &std::path::Path) -> Self {
-        let mods_dir = root.join("mods");
+        let mods_dir = mods_dir_of(root);
         let hot_cfg = HotConfig::load_or_create(&mods_dir);
         let anim = AnimController::new(&mods_dir, hot_cfg.get());
         let mut dialogues = DialogueDirector::default();
@@ -522,6 +520,7 @@ impl ModState {
             hot_cfg.get().player_jason_dir.clone(),
             hot_cfg.get().player_lucia_dir.clone(),
         );
+        let reputation = Reputation::load(&mods_dir);
         Self {
             mods_dir,
             hot_cfg,
@@ -535,7 +534,7 @@ impl ModState {
             anim,
             prompts: PromptController::new(),
             recovery: RecoveryTracker::default(),
-            reputation: Reputation::load(&root.join("mods")),
+            reputation,
             ambush: Ambush::new(),
             last_word: None,
             ambush_rolled: false,

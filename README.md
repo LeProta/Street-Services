@@ -68,10 +68,12 @@ The voice pack (`street_services\voices\`) and the animation clips are not in th
 
 ## Installation
 
-1. Build `street_services.dll` (see below).
+1. Take [`dist/street_services.dll`](dist/street_services.dll), or build it (see below).
 2. Copy it to your `mods\` folder (`play\mods\` in the paths below).
 3. Start the game. The mod creates `street_services.ini` with the default settings.
 4. If you have the animations and voices, put the `street_services\` folder next to the DLL. The mod will then create `street_services_anims.ini` as well.
+
+Add it as a normal mod, not as a script hook. If your loader keeps mods somewhere else, copy the DLL there: settings, reputation and `street_services\` always sit next to the DLL. The log goes to `logs\` above a `mods\` folder, otherwise next to the DLL.
 
 Files used by the mod:
 
