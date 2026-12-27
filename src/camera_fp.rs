@@ -1,3 +1,5 @@
+// Copyright (c) 2026 LeProta. All rights reserved. This file is not open source: see LICENSE.
+
 //! Scripted outside shot of the talk at the car window (`CAM` natives). The first-person view is the
 //! player's own (external `F7`): this shot never opens over it, and closes when it comes on.
 //!

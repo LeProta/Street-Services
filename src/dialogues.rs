@@ -1,3 +1,5 @@
+// Copyright (c) 2026 LeProta. All rights reserved. This file is not open source: see LICENSE.
+
 //! Voice lines of the encounters: original external bank for the prostitute, spoken game lines for
 //! Jason / Lucia, one speaker at a time (`Exchange`), and in-game language detection for native
 //! bottom-right UI prompts.

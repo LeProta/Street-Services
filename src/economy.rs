@@ -1,3 +1,5 @@
+// Copyright (c) 2026 LeProta. All rights reserved. This file is not open source: see LICENSE.
+
 //! Economy, tier pricing, verified wallet balance/debit bridge,
 //! and progressive gameplay recovery buffs (health, stamina, calm/special ability).
 //!

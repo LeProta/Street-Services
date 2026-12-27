@@ -1,3 +1,5 @@
+// Copyright (c) 2026 LeProta. All rights reserved. This file is not open source: see LICENSE.
+
 //! Animation import/conversion bridge (source -> game skeleton & clip mapping)
 //! and native seated-vehicle playback controller.
 //!

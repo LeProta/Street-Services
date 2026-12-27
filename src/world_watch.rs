@@ -1,3 +1,5 @@
+// Copyright (c) 2026 LeProta. All rights reserved. This file is not open source: see LICENSE.
+
 //! Who can really see the car: police on foot, line of sight and its self-calibration.
 //!
 //! `HAS_ENTITY_CLEAR_LOS_TO_COORD` (`+0x3C0D220`) takes two flags of undocumented meaning (disassembled:

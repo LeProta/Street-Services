@@ -1,3 +1,5 @@
+// Copyright (c) 2026 LeProta. All rights reserved. This file is not open source: see LICENSE.
+
 //! Her animations: the `.zcd` files of `play\mods\street_services\animations\` take the place of the
 //! game's clip dictionaries of the same name, with no archive rebuilt and no other DLL.
 //!

@@ -1,3 +1,5 @@
+// Copyright (c) 2026 LeProta. All rights reserved. This file is not open source: see LICENSE.
+
 //! Hot-reloadable INI configuration (`play\mods\street_services.ini`).
 //!
 //! Zero external crate dependencies: clean hand-written INI parser supporting

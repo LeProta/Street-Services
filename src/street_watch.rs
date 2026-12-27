@@ -1,3 +1,5 @@
+// Copyright (c) 2026 LeProta. All rights reserved. This file is not open source: see LICENSE.
+
 //! What alarms a woman on the street: hits, shots, a weapon close to her, shocking scenes, dangerous
 //! animals.
 //!

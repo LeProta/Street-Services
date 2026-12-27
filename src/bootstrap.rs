@@ -1,3 +1,5 @@
+// Copyright (c) 2026 LeProta. All rights reserved. This file is not open source: see LICENSE.
+
 //! Standalone self-bootstrap, safe memory/detour layer, native dispatcher,
 //! script-thread tick election, native prompt literal text bridge, and read-only entity pool scanner
 //! for `street_services.dll`.

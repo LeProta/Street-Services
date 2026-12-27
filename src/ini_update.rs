@@ -1,3 +1,5 @@
+// Copyright (c) 2026 LeProta. All rights reserved. This file is not open source: see LICENSE.
+
 //! Settings files after an update of the mod: the new defaults come in, what the player changed stays.
 //!
 //! A value equal to the default it was installed with was never touched: it follows the new default. Those

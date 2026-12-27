@@ -1,3 +1,5 @@
+// Copyright (c) 2026 LeProta. All rights reserved. This file is not open source: see LICENSE.
+
 //! Where the voices are heard from: camera position and axes, distance curve, pan, closed car.
 
 use crate::bootstrap::{Entity, NativeRuntime, Vec3};

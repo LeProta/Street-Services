@@ -1,3 +1,5 @@
+// Copyright (c) 2026 LeProta. All rights reserved. This file is not open source: see LICENSE.
+
 //! Real-time PCM output of the voice lines (`waveOut`, one worker thread).
 //!
 //! The script thread only queues requests and writes the wanted mix of the current line into a

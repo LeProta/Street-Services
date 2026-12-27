@@ -1,3 +1,5 @@
+// Copyright (c) 2026 LeProta. All rights reserved. This file is not open source: see LICENSE.
+
 //! What her waiting pose puts in her hands (phone, cigarette, blunt, drink) and how she gets rid of it.
 //! Measured in game: the immediate exit drops the drink on the ground and makes
 //! the rest vanish; the exits below leave it in her hand, where it would stay for the whole walk.
