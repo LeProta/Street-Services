@@ -1,3 +1,5 @@
+// Copyright (c) 2026 LeProta. All rights reserved. This file is not open source: see LICENSE.
+
 //! Native Rockstar bottom-right UI prompt stack (`HUD::_UI_PROMPT_*`) for the game.
 //!
 //! Renders every choice directly in the game's native bottom-right prompt stack (with native

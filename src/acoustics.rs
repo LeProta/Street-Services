@@ -1,3 +1,5 @@
+// Copyright (c) 2026 LeProta. All rights reserved. This file is not open source: see LICENSE.
+
 //! What the place does to her voice, as the game does it to its passers-by (measured: `docs/TECHNIQUE.md`).
 //!
 //! A closed room takes the highs away; the corner of a building, outside, almost nothing; the walls of the

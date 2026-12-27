@@ -1,3 +1,5 @@
+// Copyright (c) 2026 LeProta. All rights reserved. This file is not open source: see LICENSE.
+
 //! External voice pack: GTA-style street voice banks (PCM16 `.wav`) played by `voice_stream`.
 //! It is the prostitute's only voice (no native game fallback).
 //!

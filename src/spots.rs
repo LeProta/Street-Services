@@ -1,3 +1,5 @@
+// Copyright (c) 2026 LeProta. All rights reserved. This file is not open source: see LICENSE.
+
 //! Where she stands: the points where the game itself has passers-by wait or lean, kept only on a pavement, behind the
 //! kerb of a road close by, with nothing before nor against her, lit, right by a lively place, with no parked car before her.
 //! No good point, no woman. The distances come from places measured in game and judged on pictures: 108, then the 461 of the tour.

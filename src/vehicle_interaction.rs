@@ -1,3 +1,5 @@
+// Copyright (c) 2026 LeProta. All rights reserved. This file is not open source: see LICENSE.
+
 //! Core GTA-style street encounter state machine, verified 64-bit vehicle classifier,
 //! seclusion evaluator, police realism tension system, and AI safety aborts.
 

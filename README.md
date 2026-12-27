@@ -4,7 +4,7 @@
 ![License](https://img.shields.io/badge/license-all%20rights%20reserved-red)
 ![Adult](https://img.shields.io/badge/content-18%2B-red)
 
-Street Services adds the classic GTA street encounters to the game. It is a native mod written in Rust (`street_services.dll`, a Windows x64 cdylib).
+Street Services adds the classic GTA street encounters to Grand Theft Auto VI. It is a native mod written in Rust (`street_services.dll`, a Windows x64 cdylib).
 
 Women wait at the game's own idle spots at night. Honk or pull up next to one, she gets in, you find somewhere quiet and pick a service. Prices depend on the district. Afterwards she walks back to her spot or leaves.
 
@@ -15,7 +15,8 @@ The mod doesn't need any other mod. Everything on screen goes through the game's
 ## Features
 
 ### Encounters
-- 23 districts in three tiers (street/motel, nightlife/downtown, VIP), open from `21:00` to `05:00`. Rain thins the street out and a thunderstorm empties it. A few districts currently have no usable spot, see [Known limitations](#known-limitations).
+- 23 districts in three tiers (street/motel, nightlife/downtown, VIP), open from `21:00` to `05:00`. Rain thins the street out and a thunderstorm empties it. A few districts currently have no usable spot.
+- In VIP districts, women only get into a sports or luxury car.
 - Spawns use the game's scenario points (`GET_SCENARIO_POINTS_IN_AREA`), on sidewalks only. The mod checks the ground, the road, the view, nearby objects, parking spaces, shops and parked cars before using one.
 - On a dry night the first woman in a district always shows up if there is a good spot in range. The next ones are random, based on the district and `frequency_scale` (`0` turns spawns off).
 - Up to 3 women wait in an area, each with her own idle pose. In a few places two of them may stand together.
@@ -26,11 +27,11 @@ The mod doesn't need any other mod. Everything on screen goes through the game's
 ### Money and reputation
 - Three services: Quick, Standard and Deluxe. The price depends on the district, the class of your car and `price_multiplier`. As in the original scenes, services are counted in animation loops. They last about 38 s, 50 s and 74 s, and `service_duration_scale` changes that.
 - Payment comes out of the in-game wallet. A service restores health, stamina and calm.
-- You can take your money back after she leaves, and she sometimes steals a few bills herself: she pockets them on her way out and your character notices a bit later.
+- You can take your money back from her body, at the cost of 30 reputation points. She sometimes steals a few bills herself: she pockets them on her way out and your character notices a bit later.
 - Muggings happen, mostly in poor districts. One man, sometimes two, bare-handed or with a knife or a pistol, comes for you or for the parked car. She may be in on it, in which case she gets out, hits you and insults you. Parts of the accomplice's behavior still haven't been tested in game.
 - The mod remembers how you treat people (`street_services_clients.ini`): rank, discount, a warmer greeting for regulars, refusals and a lasting recovery bonus.
-  - At -30 every woman in that district refuses you until you are back to -15. You regain one point per in-game minute.
-  - Killing one costs 30 points and always gets you refused in her district. Hitting or threatening one on the street counts too.
+  - At -30 every woman in that district refuses you until you are back to -15. You regain one point per minute of play.
+  - Killing one, or taking money back from her body, costs 30 points. A killing always gets you refused in her district. Hitting or threatening one on the street counts too.
   - Regulars are never robbed or set up by an accomplice.
   - Jason and Lucia are tracked separately, and so is each district. The lasting bonus follows your best rank.
 
@@ -88,7 +89,7 @@ Files used by the mod:
 | `mods\*.ini.bak` | The file as it was before the last update. For the reputation file, the last backup |
 | `mods\street_services\animations\` | Animation clips (`.zcd`) |
 | `mods\street_services\voices\` | Voice pack, Jason's and Lucia's lines, and `lips.bin` |
-| `logs\street-services.log` | Mod log, written when `debug_log = true` |
+| `logs\street-services.log` | Mod log, started over at each launch. `debug_log = true` adds more detail |
 
 ## Building
 
@@ -107,7 +108,8 @@ Drive up to a woman who is waiting. A native "Hail" prompt appears in the bottom
 | Action | Default control |
 |---|---|
 | Hail | Your horn, or `E` (`hail_key`) |
-| Accept at the window, be nice | Your confirm button (Cross / A) |
+| Accept at the window | Your confirm button (Cross / A), or `E` (`hail_key`) |
+| Be nice | Your confirm button (Cross / A) |
 | Quick | Your confirm button (Cross / A) |
 | Standard | Square / X (`menu_standard_action`) |
 | Deluxe | Triangle / Y (`menu_deluxe_action`) |
@@ -119,7 +121,7 @@ On a keyboard, use the key the game draws next to each line. It follows your own
 
 A service you can't afford is greyed out. If you can't afford any of them, the prices stay up for about 3 seconds, then she gets annoyed and leaves.
 
-Some car actions share buttons with the menu (exit, handbrake, camera, headlights, ducking). They are blocked at the window, in the menu, during the talk and during the service. During the service all other driving and character actions are blocked too, except "Quit" and the camera.
+Some car actions share buttons with the menu (exit, handbrake, camera, headlights, ducking). They are blocked at the window, in the menu, during the talk and during the service. During the service all other driving and character actions are blocked too, except "Quit" and looking around.
 
 `horn_key`, `cancel_key` and `Enter` are only fallbacks for when the game's prompts or actions are missing. `cancel_key` also works while she is getting in and during the drive.
 
@@ -142,17 +144,17 @@ When you update the mod, the next launch adds new options and new defaults to `s
 | `[seclusion]` | What counts as a quiet place: search time, distance to the road, witnesses, traffic |
 | `[session]` | `max_services_per_session`, `service_duration_scale` (length of the middle part of a service, 0.5 to 3.0, applied from the next service), patience in the menu, talk afterwards |
 | `[economy]` | `price_multiplier`, `client_memory`, how much money you can take back |
-| `[risks]` | Chance of a mugging, of her being an accomplice (`accomplice_chance`) and of theft (`pickpocket_chance`), see below |
+| `[risks]` | Chance of a mugging (`ambush_chance`), of her being an accomplice (`accomplice_chance`) and of theft (`pickpocket_chance`), see below |
 | `[police]` | `mode` (`off` / `realistic`), alert distances, witnesses, shocking event types, hostile animals, extra police models |
 | `[ambience]` | Car rocking, controller vibration, cabin light, headlights |
 | `[voices]` | Volume, lip sync, cries, muffling, acoustics, source of Jason's and Lucia's voices, whitelist/blacklist, folders |
 | `[controls]` | Keys, controller actions, blocked actions, horn debounce |
 | `[advanced]` | `experimental_scripted_anim`, `manifest_path`, `low_vehicle_max_roof`, `camera_rot_units` (`auto`, `degrees`, `radians`) |
-| `[zone.<name>]` | Custom zone: `name`, `tier`, `x`, `y`, `radius`, `spawn_weight`, `require_vip_vehicle` |
+| `[zone.<name>]` | Custom zone: `name`, `tier`, `x`, `y`, `radius`, `spawn_weight`, `require_vip_vehicle` (sports or luxury car only, on by default for the VIP tier) |
 | `[restricted.<name>]` | Forbidden area: `x`, `y`, `radius` |
 
 Risks by district:
-- Muggings and theft use the configured value in poor districts and half of it in nightlife districts. They never happen in upscale ones. `pickpocket_chance` defaults to 0.06.
+- Muggings and theft use the configured value in poor districts and half of it in nightlife districts. They never happen in upscale ones. `ambush_chance` and `pickpocket_chance` both default to 0.06.
 - `accomplice_chance` defaults to 0.25, which works out to 35% in poor districts, 15% in nightlife districts and never in upscale ones. Set it to 0 to turn accomplices off.
 
 Voices:
@@ -183,11 +185,11 @@ Main modules in `src/`:
 | Module | Purpose |
 |---|---|
 | `bootstrap.rs` | DLL loading, chainable `mainCRTStartup` detour, native scanner, prompt text, entity pools |
-| `config.rs` | INI parser, live reload, custom zones |
+| `config.rs`, `ini_update.rs` | INI parser, live reload, custom zones, settings updates |
 | `zones.rs` | Leonida districts, base prices, hours and weather |
 | `npc_spawn.rs`, `spots.rs` | Asynchronous spawning and choice of spots |
 | `vehicle_interaction.rs` | Encounter state machine, vehicle classes, quiet places, police tension |
-| `dialogues.rs`, `voice_pack.rs`, `voice_stream.rs`, `listener.rs`, `lips.rs` | Lines, voice pack, audio playback, 3D sound, lip sync |
+| `dialogues.rs`, `voice_pack.rs`, `voice_stream.rs`, `listener.rs`, `acoustics.rs`, `lips.rs` | Lines, voice pack, audio playback, 3D sound, walls and echo, lip sync |
 | `anim_bridge.rs`, `clips.rs`, `walk.rs`, `held.rs`, `camera_fp.rs` | Animations and clip loading, walking, held objects, window shot |
 | `street_watch.rs`, `world_watch.rs`, `events.rs`, `rumble.rs` | Street reactions, police and witnesses, muggings, vibration |
 | `economy.rs`, `reputation.rs`, `prompts.rs` | Wallet and prices, reputation, native prompts |
@@ -200,6 +202,7 @@ Main modules in `src/`:
 ## Known limitations
 
 - Only one build of the game works, since the RVAs and fingerprints are specific to it.
+- Voice lines and animations both need their files, in the `street_services\` folder next to the DLL.
 - Without the voice pack, the women are silent.
 - Without the clips in `street_services\animations\`, the game's normal seated pose is used.
 - The voice pack and the clips are only in the release zip, not in the source.
@@ -210,6 +213,6 @@ Main modules in `src/`:
 
 ## License
 
-All rights reserved. You may download the official release and play with it, for personal use. The code is public so it can be read, not reused. Apart from that, you may not copy, modify, redistribute or reuse any part of it, in any form, without written permission. See [`LICENSE`](LICENSE).
+All rights reserved. You may download the official release and play with it, for personal use. The code is public so it can be read, not reused. Apart from that, you may not copy, modify, redistribute or reuse any part of it, in any form, or use it to train or test an AI model, without written permission. See [`LICENSE`](LICENSE).
 
 Clip loading (`src/clips.rs`) follows the method used by [vicerpf-modloader](https://github.com/0x000NULL/vicerpf-modloader), which stays under its own MIT license. See [`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md).

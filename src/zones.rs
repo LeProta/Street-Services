@@ -1,3 +1,5 @@
+// Copyright (c) 2026 LeProta. All rights reserved. This file is not open source: see LICENSE.
+
 //! Leonida zone definitions (verified map coordinates), active schedule filtering,
 //! and weather attenuation.
 

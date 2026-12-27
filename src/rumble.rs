@@ -1,3 +1,5 @@
+// Copyright (c) 2026 LeProta. All rights reserved. This file is not open source: see LICENSE.
+
 //! Pad vibration of the acts, with the original game's own values: a short one on each stroke of the oral service, a long one at
 //! the end of each service. During the two other services the car already shakes the pad: nothing is added there.
 

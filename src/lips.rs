@@ -1,3 +1,5 @@
+// Copyright (c) 2026 LeProta. All rights reserved. This file is not open source: see LICENSE.
+
 //! Her mouth follows her lines, and Jason's his: the mouth track the original game (hers) or the game (his) stores with each of them
 //! (`lips.bin`, generated separately) is written, in memory only, over a face clip of the
 //! game that `PLAY_FACIAL_ANIM` then plays. The clip gets its own bytes back after every line.

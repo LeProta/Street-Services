@@ -1,3 +1,5 @@
+// Copyright (c) 2026 LeProta. All rights reserved. This file is not open source: see LICENSE.
+
 //! Client memory kept between sessions (`play\mods\street_services_clients.ini`), one record per protagonist and
 //! district.
 

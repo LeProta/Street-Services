@@ -1,3 +1,5 @@
+// Copyright (c) 2026 LeProta. All rights reserved. This file is not open source: see LICENSE.
+
 //! Street trouble around an encounter: a mugger, sometimes two, who comes for the parked car.
 //!
 //! Low rent districts first. Never during a paid service: the timer stops meanwhile.

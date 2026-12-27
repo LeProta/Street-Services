@@ -1,3 +1,5 @@
+// Copyright (c) 2026 LeProta. All rights reserved. This file is not open source: see LICENSE.
+
 //! Her walks to a window, a door or her spot: the game finds the way, this watches that she gets there.
 
 use crate::bootstrap::Vec3;

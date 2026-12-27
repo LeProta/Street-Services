@@ -1,3 +1,5 @@
+// Copyright (c) 2026 LeProta. All rights reserved. This file is not open source: see LICENSE.
+
 //! Non-blocking async NPC spawning pipeline for the game (`CREATE_PED_ASYNC`),
 //! using verified zone-specific ambient female ped models and street-corner scenarios.
 //!

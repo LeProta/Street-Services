@@ -1,3 +1,5 @@
+// Copyright (c) 2026 LeProta. All rights reserved. This file is not open source: see LICENSE.
+
 //! Standalone native DLL (`street_services.dll`) for the game.
 //!
 //! Architecture modules:
