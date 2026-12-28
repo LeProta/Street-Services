@@ -15,7 +15,7 @@ The mod doesn't need any other mod. Everything on screen goes through the game's
 ## Features
 
 ### Encounters
-- 23 districts in three tiers (street/motel, nightlife/downtown, VIP), open from `21:00` to `05:00`. Rain thins the street out and a thunderstorm empties it. A few districts currently have no usable spot.
+- 2° districts in three tiers (street/motel, nightlife/downtown, VIP), open from `21:00` to `05:00`. Rain thins the street out and a thunderstorm empties it. A few districts currently have no usable spot.
 - In VIP districts, women only get into a sports or luxury car.
 - Spawns use the game's scenario points (`GET_SCENARIO_POINTS_IN_AREA`), on sidewalks only, far ahead of the car (`55–110 m` by default, with speed lead and off-screen preference to avoid pop-in). The mod checks the ground, the road, the view, nearby objects, parking spaces, shops and parked cars before using one.
 - On a dry night the first woman in a district always shows up if there is a good spot in range. The next ones are random, based on the district and `frequency_scale` (`0` turns spawns off).
