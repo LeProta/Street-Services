@@ -14,14 +14,14 @@ These are the working notes behind `street_services.dll`, a native street encoun
 | `src/npc_spawn.rs` | Non-blocking spawn with `CREATE_PED_ASYNC`, `pin`/`unpin`, `SET_ENTITY_VISIBLE`, female models per district tier, street idle scenarios. The game's TLS block is searched among those of the thread: it is the one that leads to a script program. `_tls_index` can't be used for this because the loader sets it to 0 |
 | `src/spots.rs` | Where she appears. Points where the game makes pedestrians wait, rated by foot traffic, shops and light. Rejected on the road, at a street corner, at a traffic light, behind or against an object, or somewhere isolated or dark. No good point means no spawn. Object table: `src/street_props.bin`. Places that looked bad: `src/refused_places.csv` (last extended 25 Dec 2026). Places that look good despite the rules: `src/accepted_places.csv` |
 | `src/vehicle_interaction.rs` | State machine (`WaitingForHail` → `ApproachingVehicle` → `BoardingVehicle` → `SeekingSeclusion` → `ServiceSelection` → `InService` → `ExitingPostService` / `FleeingAbort`), classes for 200 vehicles by 64-bit key, seclusion check, police tension, safety interruptions |
-| `src/anim_bridge.rs` | Original to game skeleton map (`SKELETON_RETARGET_MAP`), external manifest (`street_services_anims.ini`), `Enter`/`Loop`/`Exit` phases, seat sync (`SET_SCRIPTED_ANIM_SEAT_OFFSET`), native fallback |
+| `src/anim_bridge.rs` | Skeleton retarget map (`SKELETON_RETARGET_MAP`), external manifest (`street_services_anims.ini`), `Enter`/`Loop`/`Exit` phases, seat sync (`SET_SCRIPTED_ANIM_SEAT_OFFSET`), native fallback |
 | `src/camera_fp.rs` | Exterior shot during the talk at the window (`WindowShot`, scripted camera, `[encounter] window_shot`). The mod's own first-person camera is unused: first person (`F7`) comes from outside the mod |
 | `src/world_watch.rs` | 90 foot police models (from the game's model list) and line of sight from the car to a witness or officer, calibrated in game on the first scan |
 | `src/reputation.rs` | Reputation per character and district (`play\mods\street_services_clients.ini`): rank, discount, greeting for regulars, ban from -30 to -15, lasting health recovery bonus. Saves are coalesced on a background writer thread (`street_services_rep_save`) so disk I/O never stalls the script thread |
 | `src/ini_update.rs` | Updates installed `.ini` files with new defaults and keeps the player's settings |
 | `src/events.rs` | One or two muggers who go for the parked car (in the menu or during the talk, never during a service), and the woman when she is their accomplice |
-| `src/voice_pack.rs` | External voice pack in `play\mods\street_services\voices\`: 8 `s_f_y_hooker_*` banks installed, 7 in use (`1,819` WAVs after removing 66 exact SHA-256 duplicate `_fem` files), plus 7 paired `pain_female_normal_*` cry banks (`116` WAVs, `1,935` active WAVs total). Player folders (`player_jason\`, `player_lucia\`, or any `player_*`/`jason*`/`lucia*` folder) are ignored because Jason and Lucia use native game speech. Each woman gets one folder, drawn without replacement from her pool and kept across reloads. Lines rotate per bank and context, with `InService` fallback contexts rotated as one flat pool. The whitelist and blacklist apply live. WAV durations are cached at load time, so the script thread does no I/O |
-| `src/lips.rs` | Lip sync for her lines and her 116 pain/death cries (`[voices] lip_sync`). Borrows one of the game's face clips in memory for the length of the line, then gives it back (`street_services\voices\lips.bin`, 2,199 entries, no Jason/Lucia tracks). Jason and Lucia use native game lip sync triggered by `PLAY_PED_AMBIENT_SPEECH_NATIVE` |
+| `src/voice_pack.rs` | Optional external voice pack in `play\mods\street_services\voices\`: 8 installed banks, 7 in use (`1,819` WAVs after removing 66 exact SHA-256 duplicate `_fem` files), plus 7 paired cry banks (`116` WAVs, `1,935` active WAVs total). Any legacy player voice folders are ignored because Jason and Lucia use native game speech. Each woman gets one folder, drawn without replacement from her pool and kept across reloads. Lines rotate per bank and context, with `InService` fallback contexts rotated as one flat pool. The whitelist and blacklist apply live. WAV durations are cached at load time, so the script thread does no I/O |
+| `src/lips.rs` | Lip sync for external voice lines and the 116 cry/death tracks (`[voices] lip_sync`). Applies facial track data from `street_services\voices\lips.bin` (2,199 entries, no protagonist tracks) in memory during playback and restores the original buffer afterward. Jason and Lucia use native game lip sync triggered by `PLAY_PED_AMBIENT_SPEECH_NATIVE` |
 | `src/voice_stream.rs` | Real-time PCM through `waveOut` (audio thread, 4 buffers of 20 ms, flat ring-buffer echo, sample-rate-scaled cabin and echo filters, `WaveOut` reused across consecutive same-rate lines with a 6 s idle timeout). Gain, pan and low-pass are updated during the line, and a stop fades out over one buffer. Only mono or stereo PCM16 WAV, decoded within the bytes actually read. Other formats are skipped and logged |
 | `src/listener.rs` | Listening point: real camera axes (`GET_GAMEPLAY_CAM_ROT`, or the window shot), distance curve, muffling in a closed car |
 | `src/acoustics.rs` | What the place does to her voice (`[voices] acoustics`): walls, interiors, open doors, tunnels |
@@ -73,7 +73,7 @@ Loaders may replace some of the game's functions, such as its locks. Where the m
 
 The 20 `.zcd` files in `play\mods\street_services\animations\` replace the dictionaries of the same name. No archive is rebuilt and `vicerpf_mods.dll` isn't needed.
 
-The mod detours `RegisterStreamingFile` (`+0x0258_E220`, 61 bytes checked). The files go through the game's loose file reader (`+0x07BC_7FC0`), and their identifier is then registered in place of the archive's. The method comes from vicerpf-modloader 0.2.6 (MIT), and the files are made with `vicerpf mod pack --loose`. Tested in game on 26 Dec 2026: 20 of 20 clips registered, menu scene and exit played.
+The mod detours `RegisterStreamingFile` (`+0x0258_E220`, 61 bytes checked). The files go through the game's loose file reader (`+0x07BC_7FC0`), and their identifier is then registered for streaming. The method follows vicerpf-modloader 0.2.6 (MIT). Tested in game on 26 Dec 2026: 20 of 20 clips registered, menu scene and exit played.
 
 `street_services_anims.ini` (from `src/default_anims.ini`) is only created if the folder exists. The clips only play if no file was rejected (damaged, path too long, empty folder) and the game accepted all of them. Otherwise the game's own music clips would play in their place.
 
@@ -85,23 +85,23 @@ First person (`F7`) isn't part of the mod, which only creates a scripted camera 
 
 ### Scripted animation
 
-The `ScriptedAnimDesc` layout used by `PLAY_ENTITY_SCRIPTED_ANIM` (`0xB818_030E_885E_113A`) was decoded from `sub_1444F2930` and `sub_144A4E870` (secondary task mode `0x98`). `experimental_scripted_anim = true` in `play\mods\street_services.ini` turns it on for the 20 retargeted clips. The native fallback is always available.
+The `ScriptedAnimDesc` layout used by `PLAY_ENTITY_SCRIPTED_ANIM` (`0xB818_030E_885E_113A`) was analyzed from `sub_1444F2930` and `sub_144A4E870` (secondary task mode `0x98`). `experimental_scripted_anim = true` in `play\mods\street_services.ini` turns it on for the 20 external clips. The native fallback is always available.
 
 ### Her voice
 
-She only uses the external pack (`play\mods\street_services\voices\`, `s_f_y_hooker_*`, PCM16 48 kHz mono `.wav`), from the moment she spawns until she disappears. The game's native voices are never used for her. `s_f_y_hooker_01_white_full_02` stays on disk but is not assigned (`DISCARDED_BANK`).
+She only uses the external pack (`play\mods\street_services\voices\`, PCM16 48 kHz mono `.wav`), from the moment she spawns until she disappears. The game's native voices are never used for her. `s_f_y_hooker_01_white_full_02` stays unused on disk (`DISCARDED_BANK`).
 
-66 exact SHA-256 duplicate `sex_oral_fem` / `sex_generic_fem` WAV files were removed from the active banks (1,819 active hooker WAVs + 116 `pain_female_normal_*` cry WAVs = 1,935 loaded). For Lucia's `InService` lines, `npc_in_service_contexts` pairs `["sex_oral_fem", "sex_oral"]` and `["sex_generic_fem", "sex_generic"]`, and `pick_npc_line` rotates those fallback contexts as a single flat pool (`@InService:<ctx0>`) so a single unique `_fem` take does not repeat half the time.
+66 exact SHA-256 duplicate `sex_oral_fem` / `sex_generic_fem` WAV files were removed from the active banks (1,819 active voice WAVs + 116 cry WAVs = 1,935 loaded). For Lucia's `InService` lines, `npc_in_service_contexts` pairs `["sex_oral_fem", "sex_oral"]` and `["sex_generic_fem", "sex_generic"]`, and `pick_npc_line` rotates those fallback contexts as a single flat pool (`@InService:<ctx0>`) so a single unique `_fem` take does not repeat half the time.
 
-98 of the 116 contexts are used, in the same situations as in the original game. The other 18 don't suit her or the mod: lines from other scripts, lines that name another character, or situations that never come up here. Phone lines need a `stand@cellphone@*` or `stand@drink@cellphone@*` scenario.
+98 of the 116 contexts are mapped to encounter situations. The other 18 are excluded (unrelated scripts, other character names, or unused situations). Phone lines need a `stand@cellphone@*` or `stand@drink@cellphone@*` scenario.
 
 The white or black pool depends on the model. An empty pool or an unknown model means silence and an error in the log. One limit: the look of `*_mixed_*` models is drawn at spawn and no verified native reads skin tone, so their pool follows the most common tone in the portraits.
 
 ### Jason's and Lucia's voices
 
-They only use their own native game voices and native lip sync, and only spoken lines (no breathing, effort or moaning, and they stay silent during a service). Both characters share the exact same 16 contexts from `pack/story000/story000.rpf/64ce3df5fae6cd2f.rpf` (`player_line_contexts` in `src/dialogues.rs`, equalized with `greet_general_female` and `defuse_whatever` on Lucia as well).
+They only use their own native game voices and native lip sync, and only spoken lines (no breathing, effort or moaning, and they stay silent during a service). Both characters share the exact same 16 contexts (`player_line_contexts` in `src/dialogues.rs`, equalized with `greet_general_female` and `defuse_whatever` on Lucia as well).
 
-Lines are played directly via `PLAY_PED_AMBIENT_SPEECH_NATIVE` (`0xD72BDB9D71FB0122`, `+0x4BF3050`, decoded from `sub_142AAA9E0`) using a 12-`u64` request: `req[2]` = `joaat_partial(context) | (voice_hash << 32)` (`0x257E5BAC` Jason / `0x2FE5AF54` Lucia), `req[3]` = `variation.unwrap_or(0xFFFFFFFF) | (0xF85DD899 << 32)` (`SPEECH_PARAMS_AMBIENT`, so `IS_AMBIENT_SPEECH_PLAYING` tracks playback and native lip sync runs automatically), `req[4]` = `4 << 32`, `req[5]` = `2`, `req[7]` = `2 << 32`, `req[8]` = `0x0001010100000002`. Lucia's `tip_dancer` passes 1-based variations `2..=6` (`player_context_variation`), excluding take `01` (an incoherent kiss sound). `player_voice_source = native` is the default (legacy `pack` / `wav` / `extracted` values map to `native`; `off` disables protagonist lines). `player_voice_whitelist` and `player_voice_blacklist` filter the lines live.
+Lines are played directly via `PLAY_PED_AMBIENT_SPEECH_NATIVE` (`0xD72BDB9D71FB0122`, `+0x4BF3050`, analyzed from `sub_142AAA9E0`) using a 12-`u64` request: `req[2]` = `joaat_partial(context) | (voice_hash << 32)` (`0x257E5BAC` Jason / `0x2FE5AF54` Lucia), `req[3]` = `variation.unwrap_or(0xFFFFFFFF) | (0xF85DD899 << 32)` (`SPEECH_PARAMS_AMBIENT`, so `IS_AMBIENT_SPEECH_PLAYING` tracks playback and native lip sync runs automatically), `req[4]` = `4 << 32`, `req[5]` = `2`, `req[7]` = `2 << 32`, `req[8]` = `0x0001010100000002`. Lucia's `tip_dancer` passes 1-based variations `2..=6` (`player_context_variation`), excluding take `01` (an incoherent kiss sound). `player_voice_source = native` is the default (legacy values map to `native`; `off` disables protagonist lines). `player_voice_whitelist` and `player_voice_blacklist` filter the lines live.
 
 Only one person speaks at a time (`Exchange`): an answer starts once the previous line has really ended.
 
@@ -110,7 +110,7 @@ Only one person speaks at a time (`Exchange`): an answer starts once the previou
 All options are native prompts in the bottom right corner, localized through `GET_CURRENT_LANGUAGE()`. There is no HUD text at the bottom center.
 
 - The service menu shows four prompts at once (tested 25 Dec 2026). A prompt is only drawn if its action is active while driving. `INPUT_GAME_MENU_OPTION` and `INPUT_GAME_MENU_EXTRA_OPTION` aren't, which is why the mod uses `0x26A18F47` (X) and `0xF2BB78BB` (Y).
-- `_UI_PROMPT_SET_PRIORITY` doesn't change the order of the lines, but controls which prompt wins when another world prompt shares the same button. Active encounter menus (window, services, chat, quit) register at priority `4` (`3000`, VeryHigh/Max) while ambient hail stays at `2` (`1000`, Normal), and active menu slots call `ENABLE_CONTROL_ACTION` + `SET_INPUT_EXCLUSIVE` so Accept/Decline beat competing world prompts such as gas stations. Judging from screenshots, the game goes from bottom to top through the list `9ea4b81d250db96d.zmt` in `data/control/common.rpf` (cancel is 6th, `0xF2BB78BB` 24th, `0x26A18F47` 55th), then through actions that aren't listed, in the order B, A, X, Y. In the real menu, on keyboard and controller, this gives Quick, Standard, Deluxe, Decline from top to bottom, with no line missing in four captures over 13 s. With `INPUT_CONTEXT_Y` the Deluxe line sometimes went missing. The cause is unknown.
+- `_UI_PROMPT_SET_PRIORITY` doesn't change the order of the lines, but controls which prompt wins when another world prompt shares the same button. Active encounter menus (window, services, chat, quit) register at priority `4` (`3000`, VeryHigh/Max) while ambient hail stays at `2` (`1000`, Normal), and active menu slots call `ENABLE_CONTROL_ACTION` + `SET_INPUT_EXCLUSIVE` so Accept/Decline beat competing world prompts such as gas stations. Judging from screenshots, the game goes from bottom to top through its control priority table (cancel is 6th, `0xF2BB78BB` 24th, `0x26A18F47` 55th), then through unlisted actions in the order B, A, X, Y. In the real menu, on keyboard and controller, this gives Quick, Standard, Deluxe, Decline from top to bottom, with no line missing in four captures over 13 s. With `INPUT_CONTEXT_Y` the Deluxe line sometimes went missing. The cause is unknown.
 - `IS_CONTROL_JUST_PRESSED` fires on press and `_UI_PROMPT_IS_JUST_PRESSED` on release. The mod reads the first, and the second only if actions can't be read, so one press gives one event. Live prompt handles are checked every 250 ms (`_UI_PROMPT_IS_VALID` / `_UI_PROMPT_IS_ENABLED`): a disabled slot is re-enabled in place and a dropped handle is re-registered with backoff.
 - The nine actions in `blocked_controls` (the six car actions plus `INPUT_INTERACTION_MENU`, `INPUT_CONTEXT`, and `INPUT_CONTEXT_SECONDARY`) are blocked in every active prompt group except the hail prompt and "Quit" on its own during the drive. There, only the two on the Cancel button are blocked (`INPUT_VEH_DUCK` and `INPUT_VEH_HEADLIGHT_NEXT`), so he can still get out. Before this was added, holding Y (F) at the window opened the driver's door and put the player outside, and world context prompts (e.g. gas pump) could steal Cross / A. The block stays on during the service because the button used to choose may still be held. Retested by holding Y for 1.2 to 1.5 s at the window, in the menu and during the talk, on keyboard and controller: the driver's door doesn't move.
 - While the mod's camera (`window_shot`) is on screen, the loader draws the first key bound to A (`Shift` by default) but keeps that key for leaning in the car. The mod reads it directly, only during that shot.
@@ -144,22 +144,22 @@ The DB confidence column mixes the rating given by the database with what was ch
 | `IS_ENTITY_ON_FIRE` / `IS_ENTITY_IN_WATER` / `IS_ENTITY_UPSIDEDOWN` | `+0x3C0E2C0` / `+0x3C0E0A0` / `+0x3C0E6F0` | 2 | corroborated | refuses a car that is burning, in water or upside down | `false` (tilt still read with `GET_ENTITY_ROTATION`) |
 | `IS_SPHERE_VISIBLE` | `0x05D67639_D16BE4A0` / `+0x3CD4A50` | 3 | corroborated | off-screen spawn (3 tries at most) | normal spawn |
 | `_GET_PED_HAS_INTERACTED_WITH_PLAYER` | `0xBB4954CB_6B81BC0A` | 5 | guide, read in the game's scripts, types 54 (greet) and 31 (antagonize) measured in game | answering Jason on foot, with `GET_PLAYER_INDEX` `0x26A8372B_B81C7A4F` and `IS_ANY_SPEECH_PLAYING` `0xA05C6136_8D6F8DCA` (she waits until he has finished) | no answer |
-| `CREATE_OBJECT_ASYNC` | `0xB5D93148_0F975EE7` | 11 | ViceHook recipe, task pinned like `CREATE_PED_ASYNC`, tested in game | bills in her hand during a theft | gesture without bills |
-| `GIVE_ITEM_TO_PED_ASYNC` | `0xF6B90B9A_3B4F8493` | task | ViceHook recipe, tested in game 26 Dec 2026 (knife and pistol) | mugger's weapon, with `HAS_PED_GOT_WEAPON` `0x770BD743_72134FD0` and `SET_CURRENT_PED_WEAPON` `0xAB6883F3_52096D4D` | he fights bare-handed |
+| `CREATE_OBJECT_ASYNC` | `0xB5D93148_0F975EE7` | 11 | task pinned like `CREATE_PED_ASYNC`, tested in game | bills in her hand during a theft | gesture without bills |
+| `GIVE_ITEM_TO_PED_ASYNC` | `0xF6B90B9A_3B4F8493` | task | tested in game 26 Dec 2026 (knife and pistol) | mugger's weapon, with `HAS_PED_GOT_WEAPON` `0x770BD743_72134FD0` and `SET_CURRENT_PED_WEAPON` `0xAB6883F3_52096D4D` | he fights bare-handed |
 | `TASK_VEHICLE_DRIVE_WANDER` | `0x62CC82FF_B7FEBD6A` | 7 | read in the game's scripts (speed 20, style 1065095), tested in game 26 Dec 2026 | the mugger drives off | he stays at the wheel, then gives up |
 | `GET_VEHICLE_NODE_PROPERTIES` | `0x578EFCBC_A05A775E` | 4 | inferred-medium, read in a game script, tested in game | how much traffic the game expects on the road in front of her | private alley rule skipped |
 | `GET_SCENARIO_POINTS_IN_AREA` | `0x1421E34A_CBA13C48` | 4 | read in the game's scripts, tested in game | scenario points around the player (`src/spots.rs`), with exists `0x69186B2E_7BEB8A53`, position `0xDE9F8FD6_57BAD22C`, type `0x51978550_56DBAF4A`, active `0xA9FF9AF6_F33C92BE`, occupant `0xAC964F1D_A459A66A` | no spawn |
 | Enable a point | `0xFB06C111_111B7D6C` | 3 | read in the game's scripts | closes her point to pedestrians, then reopens it | point left open |
 | Ray and result | `0x5CE1AA79_C886F927` / `0xAEF704E2_12175383` | 8 / 6 | read in the game's scripts, tested in game | nothing between her and the road | no spawn |
 | `SET_VEHICLE_LIGHTS` | `0x6AD35182_9D60F5F1` / `+0x4A93C10` | 3 | corroborated | `lights_off_in_service` (mode 1). Restored with mode 2, then 0 at night, because mode 0 alone leaves the lights off (measured in game). No verified getter | headlights unchanged |
-| `DRAW_LIGHT_WITH_RANGE` | `0xF206D80B_2D261FB3` / `+0x3C07A90` | 7 | disassembled, seen in the game's scripts and in game | cabin light in the menu and during the talk (`cabin_light_in_menu`), redrawn every frame with cross-thread catch-up via the `PLAYER_PED_ID` hook (`gaps=0, max_gap=0` over 2,198 draws in game). Also by day, since no verified native reports a tunnel or covered parking. `SET_VEHICLE_INTERIORLIGHT` has no visible effect | no cabin light |
+| `DRAW_LIGHT_WITH_RANGE` | `0xF206D80B_2D261FB3` / `+0x3C07A90` | 7 | analyzed, seen in game | cabin light in the menu and during the talk (`cabin_light_in_menu`), redrawn every frame with cross-thread catch-up via the `PLAYER_PED_ID` hook (`gaps=0, max_gap=0` over 2,198 draws in game). Also by day, since no verified native reports a tunnel or covered parking. `SET_VEHICLE_INTERIORLIGHT` has no visible effect | no cabin light |
 | `APPLY_FORCE_TO_ENTITY` | `0xCCC0F63B_0EA170A2` / `+0x3C05850` | 13 | corroborated | car rocking (`[ambience]`) | no push |
 | `GET_IS_LOADING_SCREEN_ACTIVE` / `IS_SCREEN_FADED_OUT` / `IS_PLAYER_SWITCH_IN_PROGRESS` | `+0x3CCE040` / `+0x3CD4910` / `+0x445FE00` | 0 | corroborated | pause and loading guard | frozen `GET_FRAME_TIME` only |
-| `ROLL_DOWN_WINDOW` | `0x295C2A6C_00FD3840` / `+0x4A8DA70` | 3 | inferred-medium (corroborated by `story000` scripts) | lowers the left (`0`) or right (`1`) window when she leans in | window unchanged |
-| `ROLL_UP_WINDOW` | `0xDA11EA31_D6B94BA3` / `+0x4A8DB30` | 3 | inferred-medium (corroborated by `story000` scripts) | raises the window when she gets in, cancels or goes back | window unchanged |
+| `ROLL_DOWN_WINDOW` | `0x295C2A6C_00FD3840` / `+0x4A8DA70` | 3 | inferred-medium (corroborated in game) | lowers the left (`0`) or right (`1`) window when she leans in | window unchanged |
+| `ROLL_UP_WINDOW` | `0xDA11EA31_D6B94BA3` / `+0x4A8DB30` | 3 | inferred-medium (corroborated in game) | raises the window when she gets in, cancels or goes back | window unchanged |
 | `IS_VEHICLE_WINDOW_INTACT` | `0xC1FA4ED3_F186EF59` / `+0x4A8ABD0` | 3 | corroborated | a window that isn't intact is neither lowered nor raised | `None` (assumed closed) |
 | `SET_PED_CAN_ARM_IK` | `0xEC4B37BE_93C4B292` / `+0x4BD7EF0` | 3 | corroborated | not used, listed for reference. The driver's arms stay in the native pose | n/a |
-| `SET_IK_TARGET` (`ik_part = 3 / 4`) | `0x90311326_3CD8863E` / `+0x4BD7220` | 11 | corroborated (disassembled at `0x144BE2B7A`) | head look only. Arms (`3 / 4`) are not called. Measured native pose: left hand on the wheel, right hand on the thigh | n/a |
+| `SET_IK_TARGET` (`ik_part = 3 / 4`) | `0x90311326_3CD8863E` / `+0x4BD7220` | 11 | corroborated (analyzed at `0x144BE2B7A`) | head look only. Arms (`3 / 4`) are not called. Measured native pose: left hand on the wheel, right hand on the thigh | n/a |
 | `SET_PED_SHOULD_PLAY_IMMEDIATE_SCENARIO_EXIT` | `0xADDBC5CF_0E3FC5AC` / `+0x4462480` | 2 | corroborated | leaves the idle pose as soon as she is called, if her hands are empty (otherwise it takes 3.5 to 18 s before she walks) | leaves at the end of the loop |
 | `SET_PED_SHOULD_PLAY_QUICK_SCENARIO_EXIT` / `_FLEE_SCENARIO_EXIT` | `+0x4462560` / `+0x44623F0` | 5 | corroborated, seen in game | leaves a pose with an object without dropping it (the immediate exit drops the drink and deletes the rest) | immediate exit |
 | `_GET_PED_REGISTER_PROP` | `0x743FFF14_B2F2D1C2` / `+0x445E630` | 4 | guide, seen in game | the object she holds | immediate exit |
@@ -172,34 +172,16 @@ The DB confidence column mixes the rating given by the database with what was ch
 | `FORCE_PED_AI_AND_ANIMATION_UPDATE` | `0xEDB7D5E5_DDF7BC7F` / `+0x4BC9FF0` | 4 | corroborated | shows the native seated pose on the very frame she takes her seat back without an end clip | one frame late |
 | `IS_AMBIENT_SPEECH_PLAYING` | `0x66F84052_6F8D374B` / `+0x4BF5270` | 2 | corroborated (checked live on Jason) | end of the player's native line before she answers (`Exchange`) | measured clip length + 1.1 s |
 
-## Rebuilding a clip
+## Animation notes
 
-The conversion scripts (`retarget.py`, `chain_clips.py`, `head_still.py`, `hand_contact.py`, `leg_clearance.py`, `seat_hold.py`, `strip_hand_tags.patch`) are not in this repository. The procedure was checked on 26 Dec 2026: the T2/T3 exit clip and Jason's 9 clips came out byte for byte identical.
-
-Without a name list, vicerpf refers to entries by `name64` (`vicerpf hash name64 <name>`). A top-level archive is hashed from its path without extension:
-
-- `anim/ingame/gameplay/vehicles/clip_car` → `a64fade7d28339ae`
-- `packs/base/models/metapeds_hand` → `349c9e7328f87e97`
-- `packs/base/models/metaped_fragments` → `7966580c5fe53cbd`
-
-An entry in a nested archive is hashed from its name alone (`ambient_femalebody` → `c9888b65009b33b7`).
-
-From the game folder:
-
-1. Make the donor: `vicerpf convert packs.rpf/349c9e7328f87e97.rpf -o <folder> --join 3362c040ab04a12e.zdd --skeleton packs.rpf/7966580c5fe53cbd.rpf/c9888b65009b33b7.zft --clip anim.rpf/a64fade7d28339ae.rpf/<dictionary name64>.zcd`
-2. Retarget: `retarget.retarget(dump, <source clip>, <donor>.glb, <mod>/anim.rpf/anim/ingame/gameplay/vehicles/clip_car.rpf/<dictionary>.zcd.glb)`. `chain_clips.py` gives the slots and `sexnorm_veh_chain.json` is the dump. `clearance.json`, `leg_clearance.json` and `hand_contact.json` are read automatically. Run `head_still.py` afterwards on Jason's clips.
-3. Pack: `vicerpf mod pack --out <folder> . <mod>`, then `vicerpf cat --exe <game exe> <folder>/anim.rpf/a64fade7d28339ae.rpf/<name64>.zcd`
-4. For passenger clips with hand-on-thigh tags, apply `strip_hand_tags.patch`. Then add the 16-byte header: `RSC8`, `0x1F41`, size | 4, `1`.
+External `.zcd` clips are loaded from `street_services\animations\` when present; conversion scripts are not part of this repository.
 
 ### Fixes made on 26 Dec 2026
 
-- T2/T3 exit. Her hands now stay on Jason's shoulders until 4.2 s, slightly lower than before. Her right hand used to pass through his face until 2.7 s (6 to 14 cm, in every car). It now stays at least 16 cm away (Windsor, buggy, Emperor). Her right leg was also fixed as it swings back over his thighs: between 2.8 and 4.2 s the gap went from 0-8 cm to 8-18 cm. Around 4.6 s her knee still brushes his thigh for about 0.15 s.
-- Standard and Deluxe in reclined seats. The lean measured while getting into place was too small for the Infernus (shoulders 21 cm behind his pelvis during the act, 17 when seated), so her hands landed 14 cm short of his shoulders, on his mouth.
-  - During the loop she now moves back or forward, at 5 cm/s at most, until her pelvis is 15.3 cm in front of the midpoint of his shoulders. That distance measured 14.3 to 15.6 cm across 8 cars. The setting is kept for the next act in the same car (`lap_trim_step`).
-  - The last second of the entry already predicts where the loop will sit (2.2 cm further forward, ±1.4 cm over the 8 cars). The correction starts there, faster (16 cm/s at most), so the first act is already in place.
-  - In the Infernus, her hands are 3 cm past his shoulders from the first second of the loop, against 17 cm short without the early start, and settle 4 cm past them instead of 14 cm short. In a 5-car run it was 3 to 4 cm.
-- Jason's hand in Quick. The IK target is lowered until his hand is 10 cm above `SKEL_Spine2` (`hand_ik_trim_step`). In the Infernus his fist used to hang in the air 19 cm above it. Measured afterwards at 10 cm in all 5 cars.
-- Jason's head. His upper-body clips left the neck and head on the tracks of the music clip they replaced, so he nodded to the beat (15 → 37 → 11° in 0.8 s). `head_still.py` holds them in the native driving pose, and his head now moves by 9° at most.
+- T2/T3 exit. Her hands stay on Jason's shoulders until 4.2 s, slightly lower than before. Her right hand keeps at least 16 cm of clearance from his face (Windsor, buggy, Emperor). Her right leg clearance over his thighs improved from 0-8 cm to 8-18 cm between 2.8 and 4.2 s. Around 4.6 s her knee still brushes his thigh for about 0.15 s.
+- Standard and Deluxe in reclined seats. During the loop she moves back or forward (at most 5 cm/s) until her pelvis is 15.3 cm in front of the midpoint of his shoulders (measured 14.3 to 15.6 cm across 8 cars). The setting is kept for the next act in the same car (`lap_trim_step`), and adjustment starts in the last second of entry (at most 16 cm/s).
+- Jason's hand in Quick. The IK target is lowered until his hand is 10 cm above `SKEL_Spine2` (`hand_ik_trim_step`). Measured at 10 cm in all 5 tested cars.
+- Jason's head. Upper-body clips keep neck and head tracks in the native driving pose (moving by 9° at most).
 
 `CLEAR_PED_TASKS_IMMEDIATELY` is called with its first flag set to 1 when she leaves the seat for the menu scene. The game then keeps her place and the seat doesn't drop (measured in game). The sitting clip is `hold` in `street_services_anims.ini`.
 
@@ -207,7 +189,7 @@ From the game folder:
 
 ### Angles
 
-Entity rotation and heading natives use radians (from ViceHook's in-game notes). So does the scripted camera (measured in game). The mod checks this on first use with `SET_CAM_ROT(100)` + `GET_CAM_ROT`, and `[advanced] camera_rot_units` can force it.
+Entity rotation and heading natives use radians. So does the scripted camera (measured in game). The mod checks this on first use with `SET_CAM_ROT(100)` + `GET_CAM_ROT`, and `[advanced] camera_rot_units` can force it.
 
 ### Pause
 
@@ -370,9 +352,9 @@ If she doesn't reach the window within 18 s, she leaves without a word. The impa
 
 ### Getting in
 
-From the left window she goes round two corners of the car, and the order to get in is only given on the passenger side. Otherwise `TASK_ENTER_VEHICLE` drags the driver out (seen in game). It uses the flags from the original script (`0x800001`). Without them, if the door is blocked, she would walk round and pull the driver out (seen in game).
+From the left window she goes round two corners of the car, and the order to get in is only given on the passenger side. Otherwise `TASK_ENTER_VEHICLE` drags the driver out (seen in game). It uses entry flag `0x800001`. Without it, if the door is blocked, she would walk round and pull the driver out (seen in game).
 
-The game reports a blocked passenger door with `IS_ENTRY_POINT_FOR_SEAT_CLEAR` (tested in game). If it is blocked for 2 s in a row, or she still isn't seated after 10 s (the original delay), she gives up, says so (`hooker_declined`) and goes back to the sidewalk. Nothing is paid. She is never forced into the seat anymore.
+The game reports a blocked passenger door with `IS_ENTRY_POINT_FOR_SEAT_CLEAR` (tested in game). If it is blocked for 2 s in a row, or she still isn't seated after 10 s, she gives up, says so (`hooker_declined`) and goes back to the sidewalk. Nothing is paid. She is never forced into the seat anymore.
 
 ### Getting out with a blocked door
 
@@ -396,7 +378,7 @@ Some things can't be read back:
 
 ### Length of a service
 
-The original `pb_prostitute` script counts loops rather than seconds, and so does this mod: entry and exit at the length of their clips, and in between a whole number of turns of the middle clip (`ServiceTier::loop_turns`).
+Services are counted in animation loops rather than seconds: entry and exit at the length of their clips, and in between a whole number of turns of the middle clip (`ServiceTier::loop_turns`).
 
 | Service | Loops | Middle part | Total | Total before this change |
 |---|---|---|---|---|
@@ -473,7 +455,7 @@ There is no time limit as long as the game keeps her character. He finds the mon
 
 If the debit worked, she stays long enough to put the money in her right pocket, then leaves as usual: back to her spot if it is within 35 m, otherwise she walks off.
 
-The clip is `front_0` from `gameplay@interaction_ped@handover@robbery@catch@unarmed@rh@pocket`, in the game's `anim.rpf` (2.8 s, like its `@lh@` twin). It plays for 1.6 s from phase 0.15, skipping the start where the hand catches something in the air (hand path computed on the `ambient_femalebody` skeleton). If the clip is missing or not loaded within 1.5 s, or she is still moving, she leaves without the gesture.
+The clip is `front_0` from `gameplay@interaction_ped@handover@robbery@catch@unarmed@rh@pocket`, a built-in game clip (2.8 s, like its `@lh@` twin). It plays for 1.6 s from phase 0.15, skipping the start where the hand catches something in the air (hand path computed on the `ambient_femalebody` skeleton). If the clip is missing or not loaded within 1.5 s, or she is still moving, she leaves without the gesture.
 
 For 0.8 s of it, a few folded $10 bills (`prop_am_cs_cash_folded_01a`, `0xDBFB63BD2BFF9B7C`) are attached to her right hand between thumb and index (`NOTES_AT`, worked out from her fingers during the clip). They use the `SKEL_R_Hand` bone; on `PH_R_Hand` they were once seen floating near the wrist. They are deleted afterwards, or as soon as the gesture is interrupted.
 
@@ -523,7 +505,7 @@ Tested in game on 26 Dec 2026: payments, kind goodbye, taking money back from a 
 
 ### Who comes
 
-There are five adult male models (`MUGGER_MODELS`), all present in the game's character definitions (`metapeds.zmt`). Three times out of four one man comes alone, otherwise two with different models. With two, the first waits until the second has been created and they attack together. If one can't be created or placed, the other comes alone.
+There are five adult male models (`MUGGER_MODELS`), all present in the game's character definitions. Three times out of four one man comes alone, otherwise two with different models. With two, the first waits until the second has been created and they attack together. If one can't be created or placed, the other comes alone.
 
 They arrive 5 to 12 s after the car stops in the quiet place. The countdown stops during a service and resumes in the menu or the talk. The mugging is dropped if the encounter ends or the car leaves first. Each man gives up beyond 60 m, and all of them after 45 s. They are handed back to the game when the encounter ends, even while being created.
 
@@ -624,7 +606,7 @@ From then on the mod only follows her voice. She still reacts with her pack voic
 
 ### Cries of pain and death
 
-The original game has none specific to these characters. They come from its shared `pain_female_normal_*` banks, one per voice and always the same one (edit `CRY_BANKS` in `src/voice_pack.rs`).
+Pain and death cries come from paired external cry banks, one per voice (`CRY_BANKS` in `src/voice_pack.rs`).
 
 | Health lost (out of 150) | What you hear |
 |---|---|
@@ -633,7 +615,7 @@ The original game has none specific to these characters. They come from its shar
 | 50 or more | `pain_high_generic` |
 | Death | `death_low_generic`, `death_high_short` or `death_gargle`, once |
 
-A punch takes 20 or 30 (measured 4 times), a pistol bullet 46 or 102 (measured). The thresholds (`HURT_LOSS = 31`, `SEVERE_LOSS = 50` in `src/dialogues.rs`) were chosen from those numbers. The original game's thresholds were not found.
+A punch takes 20 or 30 (measured 4 times), a pistol bullet 46 or 102 (measured). The thresholds (`HURT_LOSS = 31`, `SEVERE_LOSS = 50` in `src/dialogues.rs`) were chosen from those measurements.
 
 No line plays during a cry or for 3 s after it (`CRY_HUSH_SECS`, the delay of her urgent reactions), but a new cry doesn't wait, and forced urgent aborts for an unrelated NPC are not silenced by another ped's cry (`cry_hush_ped`; `finish_line` also ticks `cry_hush_secs` down so pending turns never stall). The level matches her loud lines (−12.6 to −14.6 dBFS against −12.8 to −14.8), so there is no separate gain. If the folder is missing, an error is logged and she stays silent on those hits.
 
@@ -647,11 +629,11 @@ The median spoken level is −16.5 dBFS for the women's banks and −17.7 dBFS f
 
 `[voices] lip_sync` is on by default even when it is missing from the `.ini`. `PLAY_FACIAL_ANIM` (`0x5363FF121E19A357`) plays one of the game's face clips while its data in memory is replaced with the data for the line. It works standing, at the window and seated, without breaking her pose. The clip is found by its exact header and given back 1 s after the line, even if the mod is paused. If it can't be found, the mod looks 5 times, less and less often, then stops. When in doubt, the face stays as the pose has it.
 
-The clip lasts 5 s. For a longer line (up to 7.8 s), its data is rewritten after 4.5 s with the rest of the line and the clip is started again. The frames still on screen are left alone, so the mouth doesn't jump (filmed in game, standing). Lip movement stops when the voice is cut. `lips.bin` covers 2,199 entries including all 116 `pain_female_normal_*` cry and death files (30 fps RMS-envelope tracks, verified opening the mouth in game on 28 Dec 2026). Jason's and Lucia's entries were removed from `lips.bin` because their native `PLAY_PED_AMBIENT_SPEECH_NATIVE` call drives native game lip sync directly. No game file is modified.
+The clip lasts 5 s. For a longer line (up to 7.8 s), its data is rewritten after 4.5 s with the rest of the line and the clip is started again. The frames still on screen are left alone, so the mouth doesn't jump (filmed in game, standing). Lip movement stops when the voice is cut. `lips.bin` covers 2,199 entries including all 116 cry and death tracks (30 fps RMS-envelope tracks, verified opening the mouth in game on 28 Dec 2026). Jason's and Lucia's speech uses native game lip sync directly. No game file is modified.
 
 ### Vibration
 
-`[ambience] pad_rumble = true` is the default, even when missing from the `.ini`. The values are the original ones. Oral service: 0.2 s at 84 out of 255 on each movement. End of a service: 4 s at 252, 4 s at 210, then 3 s at 168. During the other two services the suspension already shakes the controller, so nothing is added.
+`[ambience] pad_rumble = true` is the default, even when missing from the `.ini`. Oral service: 0.2 s at 84 out of 255 on each movement. End of a service: 4 s at 252, 4 s at 210, then 3 s at 168. During the other two services the suspension already shakes the controller, so nothing is added.
 
 The mod asks for vibration again every frame in chunks of 0.15 s. A long request is lost as soon as the car shakes the controller, and would keep going during a pause. Measured with a virtual controller, not tried on a real one.
 

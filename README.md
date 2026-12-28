@@ -4,7 +4,7 @@
 ![License](https://img.shields.io/badge/license-all%20rights%20reserved-red)
 ![Adult](https://img.shields.io/badge/content-18%2B-red)
 
-Street Services adds the classic GTA street encounters to Grand Theft Auto VI. It is a native mod written in Rust (`street_services.dll`, a Windows x64 cdylib).
+Street Services adds classic street encounters to the game. It is a native mod written in Rust (`street_services.dll`, a Windows x64 cdylib).
 
 Women wait at the game's own idle spots at night. Honk or pull up next to one, she gets in, you find somewhere quiet and pick a service. Prices depend on the district. Afterwards she walks back to her spot or leaves.
 
@@ -26,7 +26,7 @@ The mod doesn't need any other mod. Everything on screen goes through the game's
 - Prompts sit in the bottom right corner and follow the game language (`GET_CURRENT_LANGUAGE()`). Nothing is drawn in the middle of the screen.
 
 ### Money and reputation
-- Three services: Quick, Standard and Deluxe. The price depends on the district, the class of your car and `price_multiplier`. As in the original scenes, services are counted in animation loops. They last about 38 s, 50 s and 74 s, and `service_duration_scale` changes that.
+- Three services: Quick, Standard and Deluxe. The price depends on the district, the class of your car and `price_multiplier`. Services are counted in animation loops. They last about 38 s, 50 s and 74 s, and `service_duration_scale` changes that.
 - Payment comes out of the in-game wallet. A service restores health, stamina and calm.
 - You can take your money back from her body or by robbing her at gunpoint, at the cost of 30 reputation points. She sometimes steals a few bills herself: she pockets them on her way out and your character notices a bit later.
 - Muggings happen, mostly in poor districts. One man, sometimes two, bare-handed or with a knife or a pistol, comes for you or for the parked car. She may be in on it, in which case she gets out, hits you and insults you. Parts of the accomplice's behavior still haven't been tested in game.
@@ -37,11 +37,11 @@ The mod doesn't need any other mod. Everything on screen goes through the game's
   - Jason and Lucia are tracked separately, and so is each district. The lasting bonus follows your best rank.
 
 ### Voices and lip sync
-- Her lines come from an external voice pack (`street_services\voices\`). Seven active `s_f_y_hooker_*` banks are matched to her model, each paired with its own `pain_female_normal_*` bank of cries (1,935 active WAV files after removing 66 exact duplicate `_fem` files). She never uses the game's native voices.
-- Jason and Lucia use their **native game voices and native lip sync** directly (no player WAV files required). Both characters share the exact same 16 spoken contexts, and Lucia skips an incoherent kissing take on `tip_dancer`.
+- Her lines come from an optional external voice pack (`street_services\voices\`, 1,935 active WAV files across 7 voice banks and 7 paired cry banks). She never uses the game's native voices.
+- Jason and Lucia use their native game voices and native lip sync directly (no player WAV files required). Both characters share the exact same 16 spoken contexts, and Lucia skips an incoherent kissing take on `tip_dancer`.
 - Voices are positioned in 3D: they fade with distance, pan with the camera, and sound muffled from outside a closed car.
 - With `[voices] acoustics`, her voice also loses its highs behind a wall or far away, and echoes in rooms and tunnels. The settings come from measurements of the game's own pedestrians.
-- Her lips (including all 116 pain and death cries) move with the lines, using one of the game's face clips in memory (`lips.bin`).
+- Her lips (including all 116 pain and death cries) move with the lines when `street_services\voices\lips.bin` is installed.
 - The controller vibrates during the oral service and at the end of every service (`pad_rumble`).
 
 ### Reactions and police
@@ -51,7 +51,7 @@ The mod doesn't need any other mod. Everything on screen goes through the game's
 
 ### Technical
 - `street_services.ini` and `street_services_anims.ini` are reloaded every 2 seconds. You can add your own zones (`[zone.<id>]`) and forbidden areas (`[restricted.<id>]`).
-- Animations are the original clips retargeted to the game's skeleton. The mod loads them itself from `street_services\animations\`. Without them she keeps the game's normal seated pose.
+- External animations are loaded from `street_services\animations\`. Without them she keeps the game's normal seated pose.
 - First person (`F7`) isn't part of the mod. The only camera it adds is the exterior shot at the window.
 
 ## Requirements
@@ -66,7 +66,7 @@ The mod doesn't need any other mod. Everything on screen goes through the game's
 
 The native IDs, RVAs and binary fingerprints were only checked against that one build. Any other build is not supported.
 
-The voice pack (`street_services\voices\`) and the animation clips are not in this repository. They come with the DLL in `street_services.zip`, on the [Releases](https://github.com/LeProta/Street-Services/releases) page.
+Optional voice, lip-sync, and animation packs (`street_services\`) are not stored in this source repository. Check the [Releases](https://github.com/LeProta/Street-Services/releases) page for prebuilt downloads.
 
 ## Installation
 
@@ -74,7 +74,7 @@ The voice pack (`street_services\voices\`) and the animation clips are not in th
 2. Extract `street_services.dll` and the `street_services\` folder to your `mods\` folder (`play\mods\` in the paths below).
 3. Start the game. The mod creates `street_services.ini` and `street_services_anims.ini` with the default settings.
 
-To update, overwrite both. Your settings and reputation are kept. If you update from `v0.0.6` or earlier, the old `player_jason\` and `player_lucia\` folders are no longer needed and are ignored; an existing `player_voice_source = pack` setting automatically maps to `native`.
+To update, overwrite both. Your settings and reputation are kept. If you update from `v0.0.6` or earlier, old player voice folders are no longer needed and are ignored; any legacy `player_voice_source` value maps to `native`.
 
 Add it as a normal mod, not as a script hook. If your loader keeps mods somewhere else, copy the DLL there: settings, reputation and `street_services\` always sit next to the DLL. The log goes to `logs\` above a `mods\` folder, otherwise next to the DLL.
 
@@ -89,7 +89,7 @@ Files used by the mod:
 | `mods\*.ini.default` | Default values of the installed version, used to tell your changes apart during an update. Don't edit |
 | `mods\*.ini.bak` | The file as it was before the last update. For the reputation file, the last backup |
 | `mods\street_services\animations\` | Animation clips (`.zcd`) |
-| `mods\street_services\voices\` | Hooker voice pack, cry banks, and `lips.bin` (Jason and Lucia use native game voices) |
+| `mods\street_services\voices\` | Optional external voice pack, cry banks, and `lips.bin` |
 | `logs\street-services.log` | Mod log, started over at each launch. `debug_log = true` adds more detail |
 
 ## Building
@@ -160,8 +160,8 @@ Risks by district:
 
 Voices:
 - `enabled` turns the hooker voice pack on. If the pack is missing or her model is unknown, she stays silent and the log says why.
-- `player_voice_source` defaults to `native` (the game's own voices and lip sync for Jason and Lucia); legacy `pack` / `wav` / `extracted` values map to `native`, and `off` disables protagonist lines. `player_voice_whitelist` and `player_voice_blacklist` still filter contexts live.
-- `lip_sync = true` enables lip movement for the hooker voice pack and pain/death cries (`lips.bin`).
+- `player_voice_source` defaults to `native` (the game's own voices and lip sync for Jason and Lucia); legacy values map to `native`, and `off` disables protagonist lines. `player_voice_whitelist` and `player_voice_blacklist` still filter contexts live.
+- `lip_sync = true` enables lip movement for the external voice pack and cry banks (`lips.bin`).
 - `acoustics = true` is the default even if the key is missing from the file.
   - A wall between her and the camera muffles her voice when one of them is indoors. If an open door connects them, her voice comes from the door instead.
   - The corner of a building changes almost nothing. Rooms and tunnels echo, and highs drop a little with distance.
@@ -203,10 +203,10 @@ Main modules in `src/`:
 ## Known limitations
 
 - Only one build of the game works, since the RVAs and fingerprints are specific to it.
-- Hooker voice lines, lip sync and animations need their files in the `street_services\` folder next to the DLL.
+- External voice lines, lip sync and animations need their optional files in the `street_services\` folder next to the DLL.
 - Without the voice pack, the women are silent (Jason and Lucia still use their native game voices).
 - Without the clips in `street_services\animations\`, the game's normal seated pose is used.
-- The voice pack, `lips.bin` and the animation clips are only in the release zip, not in the source.
+- Optional asset packs (`voices\`, `lips.bin`, `animations\`) are not included in the source repository.
 
 ## Documentation
 
