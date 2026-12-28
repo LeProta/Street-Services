@@ -493,12 +493,10 @@ fn run(rx: &Receiver<Request>) {
         }
         if let Some(p) = active.as_mut()
             && !p.pump(next.is_some())
+            && let Some(done) = active.take()
+            && done.out.is_idle()
         {
-            if let Some(done) = active.take()
-                && done.out.is_idle()
-            {
-                idle_out = Some((done.line.rate, done.out, Instant::now()));
-            }
+            idle_out = Some((done.line.rate, done.out, Instant::now()));
         }
         if active.is_none()
             && idle_out.as_ref().is_some_and(|(_, _, since)| since.elapsed() >= IDLE_CLOSE)
@@ -513,12 +511,10 @@ fn run(rx: &Receiver<Request>) {
             active = Player::start(&req, reuse.map(|(r, o, _)| (r, o)));
             if let Some(p) = active.as_mut()
                 && !p.pump(false)
+                && let Some(done) = active.take()
+                && done.out.is_idle()
             {
-                if let Some(done) = active.take()
-                    && done.out.is_idle()
-                {
-                    idle_out = Some((done.line.rate, done.out, Instant::now()));
-                }
+                idle_out = Some((done.line.rate, done.out, Instant::now()));
             }
         }
     }

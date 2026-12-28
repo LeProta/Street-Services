@@ -1,8 +1,9 @@
 // Copyright (c) 2026 LeProta. All rights reserved. This file is not open source: see LICENSE.
 
-//! Her mouth follows her lines, and Jason's his: the mouth track the original game (hers) or the game (his) stores with each of them
+//! Her mouth follows her lines: the mouth track the original game stores with each of them
 //! (`lips.bin`, generated separately) is written, in memory only, over a face clip of the
 //! game that `PLAY_FACIAL_ANIM` then plays. The clip gets its own bytes back after every line.
+//! Jason and Lucia use native game lip sync triggered by `PLAY_PED_AMBIENT_SPEECH_NATIVE`.
 //!
 //! The clip is found by its exact header, then by the checksum of its whole content. Any doubt (two of them, other bytes, a
 //! refused read or write): no lips, the face stays as it is today. Memory only goes through `Read/WriteProcessMemory`, which
@@ -36,7 +37,7 @@ const RETRY_SECS: f32 = 60.0;
 /// Every search reads the whole memory of the game: twice as long before each new one, and no more after this many in vain.
 const MAX_MISSES: u32 = 5;
 
-/// The line being said, by her or by the protagonist.
+/// The line being said by her.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Spoken {
     pub ped: Entity,

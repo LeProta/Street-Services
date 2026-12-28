@@ -258,6 +258,29 @@ pub enum SpotReject {
     Hidden,
 }
 
+/// Public landmark from `street_props.bin` that makes a parked car too exposed for a service.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExposedSpot {
+    TrafficLight,
+    Crosswalk,
+    OpenBusiness,
+}
+
+/// Checks zero-cost embedded map data for nearby traffic lights, crosswalks, or open storefronts.
+pub fn exposed_reason(p: Vec3) -> Option<ExposedSpot> {
+    let t = Table::get();
+    if within(&t.traffic_lights, p, 12.0).next().is_some() {
+        return Some(ExposedSpot::TrafficLight);
+    }
+    if within(&t.crossings, p, 10.0).next().is_some() {
+        return Some(ExposedSpot::Crosswalk);
+    }
+    if within(&t.open, p, 10.0).next().is_some() {
+        return Some(ExposedSpot::OpenBusiness);
+    }
+    None
+}
+
 /// What surrounds a point, without looking at the world yet. `Ok`: its mark, the higher the better.
 fn mark(t: &Table, p: Vec3, node: Vec3, traffic: Option<i32>, walkers: usize, shops: usize) -> Result<f32, SpotReject> {
     let lamps = within(&t.lamps, p, LAMP_M).count();

@@ -164,9 +164,9 @@ pub fn npc_in_service_contexts(tier: ServiceTier, phase: AnimPhase, is_lucia: bo
     match (phase, tier, is_lucia) {
         (AnimPhase::Exit, ..) => &["sex_finished"],
         (_, ServiceTier::Quick, false) => &["sex_oral"],
-        (_, ServiceTier::Quick, true) => &["sex_oral_fem"],
+        (_, ServiceTier::Quick, true) => &["sex_oral_fem", "sex_oral"],
         (.., false) => &["sex_generic"],
-        (.., true) => &["sex_generic_fem"],
+        (.., true) => &["sex_generic_fem", "sex_generic"],
     }
 }
 
@@ -201,27 +201,30 @@ pub const fn chat_player_line(tone: ChatTone) -> PlayerLine {
     }
 }
 
-/// Spoken game contexts of Jason / Lucia, for both tracks (native speech and extracted WAVs).
-/// Each one was found by its wave ids `joaat("<context>_NN")` in his and in her own bank of
-/// `story000.rpf / sfx/story000.speech.player`. The wording was not transcribed.
-pub fn player_line_contexts(is_lucia: bool, line: PlayerLine) -> &'static [&'static str] {
-    match (line, is_lucia) {
-        (PlayerLine::Greeting, false) => &["greet_whats_up", "greet_friendly_female", "greet_general_female"],
-        (PlayerLine::Greeting, true) => &["greet_friendly_female", "greet_whats_up"],
-        (PlayerLine::Accept, false) => &["generic_agree"],
-        (PlayerLine::Accept, true) => &["generic_agree", "generic_interested"],
-        (PlayerLine::Refuse, false) => &["defuse_nevermind", "defuse_whatever"],
-        (PlayerLine::Refuse, true) => &["defuse_nevermind"],
-        (PlayerLine::Payment, _) => &["tip_dancer"],
-        (PlayerLine::CalmDown, _) => &["defuse_generic_low"],
-        (PlayerLine::Sorry, _) => &["excuse_me"],
-        (PlayerLine::Danger, _) => &["generic_curse_med"],
-        (PlayerLine::Sympathy, false) => &["generic_interested", "greet_compliment_general"],
-        (PlayerLine::Sympathy, true) => &["greet_compliment_general", "generic_agree"],
-        (PlayerLine::Sarcasm, false) => &["insult_subtle", "defuse_whatever"],
-        (PlayerLine::Sarcasm, true) => &["insult_subtle", "whatever"],
-        (PlayerLine::Goodbye, false) => &["goodbye_friendly"],
-        (PlayerLine::Goodbye, true) => &["goodbye_friendly", "goodbye_stranger"],
+/// Spoken game contexts of Jason / Lucia (played natively via `PLAY_PED_AMBIENT_SPEECH_NATIVE`).
+/// Both characters share the exact same 16 contexts (all verified in game for both Jason and Lucia).
+pub fn player_line_contexts(_is_lucia: bool, line: PlayerLine) -> &'static [&'static str] {
+    match line {
+        PlayerLine::Greeting => &["greet_whats_up", "greet_friendly_female", "greet_general_female"],
+        PlayerLine::Accept => &["generic_agree", "generic_interested"],
+        PlayerLine::Refuse => &["defuse_nevermind", "defuse_whatever"],
+        PlayerLine::Payment => &["tip_dancer"],
+        PlayerLine::CalmDown => &["defuse_generic_low"],
+        PlayerLine::Sorry => &["excuse_me"],
+        PlayerLine::Danger => &["generic_curse_med"],
+        PlayerLine::Sympathy => &["generic_interested", "greet_compliment_general", "generic_agree"],
+        PlayerLine::Sarcasm => &["insult_subtle", "defuse_whatever", "whatever"],
+        PlayerLine::Goodbye => &["goodbye_friendly", "goodbye_stranger"],
+    }
+}
+
+/// Selects a 1-based variation when a specific game take is incoherent for the moment.
+/// Lucia's `tip_dancer_01` is a kiss sound ("Mwah!"), while takes `2..=6` are all payment lines.
+pub fn player_context_variation(is_lucia: bool, ctx: &str, cursor: usize) -> Option<u32> {
+    if is_lucia && ctx == "tip_dancer" {
+        Some(2 + (cursor % 5) as u32)
+    } else {
+        None
     }
 }
 
@@ -300,8 +303,6 @@ enum Speaking {
     /// `dying`: final death cry (only case allowed while dead); `in_service_exit`: `Exit` `sex_finished`
     /// clip (subsequent goodbye/anecdote queues after it instead of cutting it); `wait_left`: max wait for worker start.
     Npc { ped: Entity, left: f32, calm: bool, phone: bool, dying: bool, in_service_exit: bool, wait_left: f32 },
-    /// Extracted WAV: known duration.
-    PlayerClip { left: f32, calm: bool, wait_left: f32 },
     /// Native speech: ends when `IS_AMBIENT_SPEECH_PLAYING` drops, bounded by the clip length.
     PlayerNative { elapsed: f32, longest: f32, heard: bool, calm: bool },
     Gap { left: f32 },
@@ -315,11 +316,10 @@ struct Exchange {
 }
 
 impl Exchange {
-    /// Who says a line of the voice pack.
-    fn speaker(&self, player_ped: Entity) -> Option<Entity> {
+    /// Who says a line of the voice pack (her only; Jason and Lucia use native game speech and lips).
+    fn speaker(&self, _player_ped: Entity) -> Option<Entity> {
         match self.speaking {
             Some(Speaking::Npc { ped, .. }) => Some(ped),
-            Some(Speaking::PlayerClip { .. }) => Some(player_ped),
             _ => None,
         }
     }
@@ -359,7 +359,7 @@ impl Exchange {
                 }
                 return;
             }
-            Some(Speaking::Npc { left, wait_left, .. } | Speaking::PlayerClip { left, wait_left, .. }) => {
+            Some(Speaking::Npc { left, wait_left, .. }) => {
                 if audio_started || *wait_left <= 0.0 {
                     *wait_left = 0.0;
                     *left -= dt;
@@ -1248,8 +1248,8 @@ impl DialogueDirector {
         }
         let (calm, cut_npc) = match self.exchange.speaking {
             Some(Speaking::Npc { ped: p, calm, .. }) => (calm && p == ped, p == ped),
-            // His line to her too (both pack clip and native speech).
-            Some(Speaking::PlayerClip { calm, .. } | Speaking::PlayerNative { calm, .. }) => (calm && self.talking_to == ped, false),
+            // His line to her too (native speech).
+            Some(Speaking::PlayerNative { calm, .. }) => (calm && self.talking_to == ped, false),
             _ => (false, false),
         };
         if calm {
@@ -1633,24 +1633,21 @@ impl DialogueDirector {
                 let allowed =
                     filter_player_contexts(contexts, &cfg.player_voice_whitelist, &cfg.player_voice_blacklist);
                 let rotated = rotate_contexts(&allowed, self.line_counter);
-                let hit = rt.play_ped_ambient_speech_which(player_ped, &rotated);
+                let voice_hash = if is_lucia { NativeRuntime::PLAYER_VOICE_LUCIA } else { NativeRuntime::PLAYER_VOICE_JASON };
+                let cursor = self.line_counter;
+                let hit = rotated.iter().copied().find(|ctx| {
+                    rt.play_ped_ambient_speech_var_as(
+                        player_ped,
+                        voice_hash,
+                        ctx,
+                        player_context_variation(is_lucia, ctx, cursor),
+                    )
+                });
                 hit.map(|ctx| {
                     let longest = longest_native_line_secs(ctx, is_lucia);
                     (ctx.to_string(), Speaking::PlayerNative { elapsed: 0.0, longest, heard: false, calm: is_calm(line) })
                 })
             }
-            PlayerVoiceSource::Pack => self
-                .voice_pack
-                .play_player(
-                    (player_ped, is_lucia),
-                    &format!("{line:?}"),
-                    contexts,
-                    &cfg.player_voice_whitelist,
-                    &cfg.player_voice_blacklist,
-                    self.line_counter,
-                    self.mix_of(rt, player_ped),
-                )
-                .map(|(ctx, left)| (ctx, Speaking::PlayerClip { left, calm: is_calm(line), wait_left: AUDIO_START_WAIT_SECS })),
         }
         .or_else(|| {
             self.log_silent_fallback_once(is_lucia, cfg.player_voice_source);
@@ -1832,7 +1829,8 @@ impl DialogueDirector {
             }
             SeclusionStatus::OnMainRoad
             | SeclusionStatus::HeavyTraffic(_)
-            | SeclusionStatus::RestrictedArea => {
+            | SeclusionStatus::RestrictedArea
+            | SeclusionStatus::TooExposed => {
                 if self.police_hush {
                     return;
                 }

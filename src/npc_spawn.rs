@@ -516,7 +516,7 @@ impl Hunt {
     /// One frame of it: up to `GROUNDS_A_FRAME` places on the ground (`edge`), the rays of one (`check`). `true`: it is over.
     fn look(&mut self, edge: impl Fn(&Spot) -> Option<f32>, check: impl Fn(&Spot) -> Result<(), spots::SpotReject>) -> bool {
         let mut probed = 0usize;
-        while let Some(s) = self.left.next() {
+        for s in self.left.by_ref() {
             // Cheap spatial pre-filter before running ~100 ground probes in `edge(&s)`.
             if let Some(m) = self.mate.as_ref()
                 && (!spots::TOGETHER_M.contains(&m.spot.pos.dist_2d(s.pos))

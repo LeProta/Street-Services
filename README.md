@@ -22,6 +22,7 @@ The mod doesn't need any other mod. Everything on screen goes through the game's
 - Up to 3 women wait in an area, each with her own idle pose. In a few places two of them may stand together.
 - Call her with the horn or the hail key, or just stop beside her. A menu lists the three services with their prices, one button each. Cancelling ends the encounter.
 - She walks to the window (with an exterior camera shot), opens the door and gets in. Then come the drive to a quiet place, the menu, the service, a short talk, and she leaves. She runs if something goes wrong.
+- The service menu only opens after staying stopped briefly (`1.2 s`) in a genuinely discreet spot: away from traffic lights, crosswalks, open businesses, busy roads and curbs, witnesses, and passing traffic.
 - Prompts sit in the bottom right corner and follow the game language (`GET_CURRENT_LANGUAGE()`). Nothing is drawn in the middle of the screen.
 
 ### Money and reputation
@@ -35,10 +36,12 @@ The mod doesn't need any other mod. Everything on screen goes through the game's
   - Regulars are never robbed or set up by an accomplice.
   - Jason and Lucia are tracked separately, and so is each district. The lasting bonus follows your best rank.
 
-### Voices
-- Her lines come from an external voice pack (`street_services\voices\`). An `s_f_y_hooker_*` bank is picked to match her model, and each voice has its own bank of cries. She never uses the game's native voices.
+### Voices and lip sync
+- Her lines come from an external voice pack (`street_services\voices\`). Seven active `s_f_y_hooker_*` banks are matched to her model, each paired with its own `pain_female_normal_*` bank of cries (1,935 active WAV files after removing 66 exact duplicate `_fem` files). She never uses the game's native voices.
+- Jason and Lucia use their **native game voices and native lip sync** directly (no player WAV files required). Both characters share the exact same 16 spoken contexts, and Lucia skips an incoherent kissing take on `tip_dancer`.
 - Voices are positioned in 3D: they fade with distance, pan with the camera, and sound muffled from outside a closed car.
 - With `[voices] acoustics`, her voice also loses its highs behind a wall or far away, and echoes in rooms and tunnels. The settings come from measurements of the game's own pedestrians.
+- Her lips (including all 116 pain and death cries) move with the lines, using one of the game's face clips in memory (`lips.bin`).
 - The controller vibrates during the oral service and at the end of every service (`pad_rumble`).
 
 ### Reactions and police
@@ -71,7 +74,7 @@ The voice pack (`street_services\voices\`) and the animation clips are not in th
 2. Extract `street_services.dll` and the `street_services\` folder to your `mods\` folder (`play\mods\` in the paths below).
 3. Start the game. The mod creates `street_services.ini` and `street_services_anims.ini` with the default settings.
 
-To update, overwrite both. Your settings and reputation are kept.
+To update, overwrite both. Your settings and reputation are kept. If you update from `v0.0.6` or earlier, the old `player_jason\` and `player_lucia\` folders are no longer needed and are ignored; an existing `player_voice_source = pack` setting automatically maps to `native`.
 
 Add it as a normal mod, not as a script hook. If your loader keeps mods somewhere else, copy the DLL there: settings, reputation and `street_services\` always sit next to the DLL. The log goes to `logs\` above a `mods\` folder, otherwise next to the DLL.
 
@@ -86,7 +89,7 @@ Files used by the mod:
 | `mods\*.ini.default` | Default values of the installed version, used to tell your changes apart during an update. Don't edit |
 | `mods\*.ini.bak` | The file as it was before the last update. For the reputation file, the last backup |
 | `mods\street_services\animations\` | Animation clips (`.zcd`) |
-| `mods\street_services\voices\` | Voice pack |
+| `mods\street_services\voices\` | Hooker voice pack, cry banks, and `lips.bin` (Jason and Lucia use native game voices) |
 | `logs\street-services.log` | Mod log, started over at each launch. `debug_log = true` adds more detail |
 
 ## Building
@@ -139,13 +142,13 @@ When you update the mod, the next launch adds new options and new defaults to `s
 | `[schedule]` | Opening hours (`start_hour = 21`, `end_hour = 5`), `allow_daytime_spawns`, `rain_spawn_scale`, `storm_blocks_spawn` |
 | `[spawning]` | Spawn rate and distances, `prefer_offscreen_spawn`, `lean_poses` (experimental, not in the generated file) |
 | `[encounter]` | Hail distance, delay after a refusal, doors, rear passengers, maximum tilt, `window_shot` (exterior shot at the window) |
-| `[seclusion]` | What counts as a quiet place: search time, distance to the road, witnesses, traffic |
+| `[seclusion]` | What counts as a quiet place: search time, distance to the road (`seclusion_min_road_dist = 18.0`), witnesses (`seclusion_max_witnesses = 0`), moving traffic (`max_nearby_moving_vehicles = 1`) |
 | `[session]` | `max_services_per_session`, `service_duration_scale` (length of the middle part of a service, 0.5 to 3.0, applied from the next service), patience in the menu, talk afterwards |
 | `[economy]` | `price_multiplier`, `client_memory`, how much money you can take back |
 | `[risks]` | Chance of a mugging (`ambush_chance`), of her being an accomplice (`accomplice_chance`) and of theft (`pickpocket_chance`), see below |
 | `[police]` | `mode` (`off` / `realistic`), alert distances, witnesses, shocking event types, hostile animals, extra police models |
 | `[ambience]` | Car rocking, controller vibration, cabin light, headlights |
-| `[voices]` | Volume, cries, muffling, acoustics, folders |
+| `[voices]` | Volume, lip sync (`lip_sync`), cries, muffling, acoustics, `player_voice_source` (`native` / `off`), whitelist/blacklist, folders |
 | `[controls]` | Keys, controller actions, blocked actions, horn debounce |
 | `[advanced]` | `experimental_scripted_anim`, `manifest_path`, `low_vehicle_max_roof`, `camera_rot_units` (`auto`, `degrees`, `radians`) |
 | `[zone.<name>]` | Custom zone: `name`, `tier`, `x`, `y`, `radius`, `spawn_weight`, `require_vip_vehicle` (sports or luxury car only, on by default for the VIP tier) |
@@ -156,7 +159,9 @@ Risks by district:
 - `accomplice_chance` defaults to 0.25, which works out to 35% in poor districts, 15% in nightlife districts and never in upscale ones. Set it to 0 to turn accomplices off.
 
 Voices:
-- `enabled` turns the voice pack on. If the pack is missing or her model is unknown, she stays silent and the log says why.
+- `enabled` turns the hooker voice pack on. If the pack is missing or her model is unknown, she stays silent and the log says why.
+- `player_voice_source` defaults to `native` (the game's own voices and lip sync for Jason and Lucia); legacy `pack` / `wav` / `extracted` values map to `native`, and `off` disables protagonist lines. `player_voice_whitelist` and `player_voice_blacklist` still filter contexts live.
+- `lip_sync = true` enables lip movement for the hooker voice pack and pain/death cries (`lips.bin`).
 - `acoustics = true` is the default even if the key is missing from the file.
   - A wall between her and the camera muffles her voice when one of them is indoors. If an open door connects them, her voice comes from the door instead.
   - The corner of a building changes almost nothing. Rooms and tunnels echo, and highs drop a little with distance.
@@ -185,7 +190,7 @@ Main modules in `src/`:
 | `zones.rs` | Leonida districts, base prices, hours and weather |
 | `npc_spawn.rs`, `spots.rs` | Asynchronous spawning and choice of spots |
 | `vehicle_interaction.rs` | Encounter state machine, vehicle classes, quiet places, police tension |
-| `dialogues.rs`, `voice_pack.rs`, `voice_stream.rs`, `listener.rs`, `acoustics.rs` | Lines, voice pack, audio playback, 3D sound, walls and echo |
+| `dialogues.rs`, `voice_pack.rs`, `voice_stream.rs`, `listener.rs`, `acoustics.rs`, `lips.rs` | Lines, hooker voice pack, audio playback, 3D sound, walls and echo, lip sync |
 | `anim_bridge.rs`, `clips.rs`, `walk.rs`, `held.rs`, `camera_fp.rs` | Animations and clip loading, walking, held objects, window shot |
 | `street_watch.rs`, `world_watch.rs`, `events.rs`, `rumble.rs` | Street reactions, police and witnesses, muggings, vibration |
 | `economy.rs`, `reputation.rs`, `prompts.rs` | Wallet and prices, reputation, native prompts |
@@ -198,10 +203,10 @@ Main modules in `src/`:
 ## Known limitations
 
 - Only one build of the game works, since the RVAs and fingerprints are specific to it.
-- Voice lines and animations both need their files, in the `street_services\` folder next to the DLL.
-- Without the voice pack, the women are silent.
+- Hooker voice lines, lip sync and animations need their files in the `street_services\` folder next to the DLL.
+- Without the voice pack, the women are silent (Jason and Lucia still use their native game voices).
 - Without the clips in `street_services\animations\`, the game's normal seated pose is used.
-- The voice pack and the clips are only in the release zip, not in the source.
+- The voice pack, `lips.bin` and the animation clips are only in the release zip, not in the source.
 
 ## Documentation
 

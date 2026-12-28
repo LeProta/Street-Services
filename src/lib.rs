@@ -487,8 +487,8 @@ struct ModState {
     notes: NpcSpawner,
     /// Player ped of the previous frame (character switch / respawn = new ped, A3).
     last_player_ped: Entity,
-    /// `(dir, external_npc_pack, player_source, jason_dir, lucia_dir)` of the loaded pack (reload only on change).
-    voice_pack_key: (String, bool, config::PlayerVoiceSource, String, String),
+    /// `(dir, external_npc_pack)` of the loaded hooker voice pack (reload only on change).
+    voice_pack_key: (String, bool),
     /// Another folder being read.
     new_voices: Option<Receiver<Voices>>,
     /// Vehicle and window index (`0` = FL, `1` = FR) currently rolled down for car-side talk.
@@ -533,9 +533,6 @@ impl ModState {
         let voice_pack_key = (
             hot_cfg.get().voice_pack_dir.clone(),
             hot_cfg.get().external_voice_pack,
-            hot_cfg.get().player_voice_source,
-            hot_cfg.get().player_jason_dir.clone(),
-            hot_cfg.get().player_lucia_dir.clone(),
         );
         let reputation = Reputation::load(&mods_dir);
         Self {
@@ -1561,9 +1558,6 @@ impl ModState {
             let key = (
                 self.hot_cfg.get().voice_pack_dir.clone(),
                 self.hot_cfg.get().external_voice_pack,
-                self.hot_cfg.get().player_voice_source,
-                self.hot_cfg.get().player_jason_dir.clone(),
-                self.hot_cfg.get().player_lucia_dir.clone(),
             );
             if key != self.voice_pack_key {
                 self.voice_pack_key = key;
@@ -3425,19 +3419,13 @@ fn read_voices(mods_dir: &std::path::Path, cfg: &config::Config) -> Voices {
 
 fn load_voice_pack(mods_dir: &std::path::Path, cfg: &config::Config) -> VoicePack {
     let dir = mods_dir.join(&cfg.voice_pack_dir);
-    let load_player_packs = cfg.player_voice_source == config::PlayerVoiceSource::Pack;
-    let pack = if cfg.external_voice_pack || load_player_packs {
-        VoicePack::load_with_players(
-            &dir,
-            cfg.external_voice_pack,
-            if load_player_packs { &cfg.player_jason_dir } else { "" },
-            if load_player_packs { &cfg.player_lucia_dir } else { "" },
-        )
+    let pack = if cfg.external_voice_pack {
+        VoicePack::load(&dir)
     } else {
         VoicePack::default()
     };
     log_line(format_args!(
-        "voice pack {} (npc_pack={}, player_source={:?}, npc_banks={} (white={}, black={}), npc_lines={}, jason_wavs={}, lucia_wavs={})",
+        "voice pack {} (npc_pack={}, player_source={:?}, npc_banks={} (white={}, black={}), npc_lines={})",
         dir.display(),
         cfg.external_voice_pack,
         cfg.player_voice_source,
@@ -3445,8 +3433,6 @@ fn load_voice_pack(mods_dir: &std::path::Path, cfg: &config::Config) -> VoicePac
         pack.pool_bank_count(voice_pack::VoicePool::White),
         pack.pool_bank_count(voice_pack::VoicePool::Black),
         pack.line_count(),
-        pack.player_line_count(false),
-        pack.player_line_count(true),
     ));
     pack
 }

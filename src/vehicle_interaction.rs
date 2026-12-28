@@ -278,6 +278,7 @@ pub enum ChatTone {
 pub enum SeclusionStatus {
     Secluded,
     OnMainRoad,
+    TooExposed,
     WitnessesNearby(usize),
     PoliceNearby,
     HeavyTraffic(usize),
@@ -419,12 +420,31 @@ pub fn may_hail(snap: &EncounterSnapshot, zone: &ZoneDef, cfg: &Config) -> bool 
 pub struct SpotScan {
     pub on_road: bool,
     pub dist_to_road_node: f32,
+    /// `GET_VEHICLE_NODE_PROPERTIES` density at the nearest road node (`None` = unknown).
+    pub road_density: Option<i32>,
+    /// Near a traffic light, crosswalk, or open night storefront (`spots::exposed_reason`).
+    pub exposed: bool,
     pub witnesses: usize,
     pub police_nearby: bool,
     /// Pool address of the closest facing policeman on foot seeing the car (if any).
     pub police_ped_addr: Option<usize>,
     pub moving_traffic: usize,
     pub restricted: bool,
+}
+
+fn is_road_rejected(
+    on_road: bool,
+    dist_to_road_node: f32,
+    road_density: Option<i32>,
+    cfg: &Config,
+) -> bool {
+    // Parked directly on a road: reject busy roads even mid-block between two nodes,
+    // and always enforce `seclusion_min_road_dist` on quieter roads.
+    (on_road
+        && (road_density.is_some_and(|d| d >= 2)
+            || dist_to_road_node < cfg.seclusion_min_road_dist))
+        // Pulled slightly onto the curb/sidewalk of a busy avenue (`density >= 3`): still too public.
+        || (!on_road && dist_to_road_node < 9.0 && road_density.is_some_and(|d| d >= 3))
 }
 
 pub fn evaluate_seclusion(scan: &SpotScan, cfg: &Config) -> SeclusionStatus {
@@ -434,7 +454,10 @@ pub fn evaluate_seclusion(scan: &SpotScan, cfg: &Config) -> SeclusionStatus {
     if scan.restricted {
         return SeclusionStatus::RestrictedArea;
     }
-    if scan.on_road && scan.dist_to_road_node < cfg.seclusion_min_road_dist {
+    if scan.exposed {
+        return SeclusionStatus::TooExposed;
+    }
+    if is_road_rejected(scan.on_road, scan.dist_to_road_node, scan.road_density, cfg) {
         return SeclusionStatus::OnMainRoad;
     }
     if scan.witnesses > cfg.seclusion_max_witnesses {
@@ -705,6 +728,8 @@ pub struct EncounterMachine {
     pub witness_alert: f32,
     pub last_seclusion: SeclusionStatus,
     pub stop_dwell_secs: f32,
+    /// Continuous time stopped in a discreet spot before the service menu opens.
+    pub secluded_dwell_secs: f32,
     pub auto_approach_cooldown: f32,
     /// Time something has stood against the passenger door, this boarding.
     pub door_blocked_secs: f32,
@@ -745,6 +770,7 @@ impl Default for EncounterMachine {
             witness_alert: 0.0,
             last_seclusion: SeclusionStatus::OnMainRoad,
             stop_dwell_secs: 0.0,
+            secluded_dwell_secs: 0.0,
             auto_approach_cooldown: 0.0,
             door_blocked_secs: 0.0,
             services_completed_count: 0,
@@ -813,6 +839,7 @@ impl EncounterMachine {
             // The search time starts again, and its warning with it.
             self.has_warned_timeout = false;
             self.stop_dwell_secs = 0.0;
+            self.secluded_dwell_secs = 0.0;
         }
         if matches!(phase, EncounterPhase::ExitingPostService | EncounterPhase::FleeingAbort) {
             self.exit_leave_issued = false;
@@ -1190,9 +1217,14 @@ impl EncounterMachine {
                 if snap.veh_speed_mps <= 1.2 {
                     if snap.seclusion.is_secluded() {
                         self.stop_dwell_secs = 0.0;
-                        self.enter_service_selection(snap.affordable_mask);
+                        self.secluded_dwell_secs += snap.dt;
+                        if self.secluded_dwell_secs >= SECLUDED_DWELL_SECS {
+                            self.secluded_dwell_secs = 0.0;
+                            self.enter_service_selection(snap.affordable_mask);
+                        }
                         return MachineCommand::None;
                     }
+                    self.secluded_dwell_secs = 0.0;
                     self.stop_dwell_secs += snap.dt;
                     if self.stop_dwell_secs > 1.5
                         && !self.has_warned_bad_spot
@@ -1204,7 +1236,10 @@ impl EncounterMachine {
                 } else if snap.veh_speed_mps > 3.0 {
                     // Moving again: a new stop may warn again.
                     self.stop_dwell_secs = 0.0;
+                    self.secluded_dwell_secs = 0.0;
                     self.has_warned_bad_spot = false;
+                } else {
+                    self.secluded_dwell_secs = 0.0;
                 }
                 MachineCommand::None
             }
@@ -1546,15 +1581,15 @@ pub fn compute_window_door_offset(rt: &NativeRuntime, veh: Entity, side: WindowS
         return Vec3::new(side.sign_x() * PASSENGER_DOOR_OFFSET.x, PASSENGER_DOOR_OFFSET.y, 0.0);
     }
     let base = rt.base();
-    if base != 0 {
-        if let Some(hit) = WINDOW_OFFSET_CACHE.with(|c| {
+    if base != 0
+        && let Some(hit) = WINDOW_OFFSET_CACHE.with(|c| {
             c.borrow()
                 .iter()
                 .find(|&&(b, v, s, _)| b == base && v == veh && s == side)
                 .map(|&(_, _, _, off)| off)
-        }) {
-            return hit;
-        }
+        })
+    {
+        return hit;
     }
     let model = rt.get_entity_model_key(veh);
     let Some((_, max_d)) = rt.get_model_dimensions(model) else {
@@ -1652,7 +1687,7 @@ pub struct InteractionController {
     since_impact: f32,
     /// A first vehicle scan exists to compare with (else moving traffic reads as zero).
     traffic_baseline: bool,
-    last_scan_log: (usize, bool),
+    last_scan_log: (SeclusionStatus, usize, bool),
     /// Known-client discount applied to every quote.
     pub price_factor: f32,
 }
@@ -1670,9 +1705,13 @@ pub fn tracked_keys(cfg: &Config) -> [u8; 5] {
 
 /// A patrol that passes behind a wall is not forgotten at once.
 const POLICE_HOLD_SECS: f32 = 2.5;
+/// Stopped & continuously secluded this long (s) before offering services.
+const SECLUDED_DWELL_SECS: f32 = 1.2;
 /// Witness range (m): closed car, and convertible (`IS_VEHICLE_A_CONVERTIBLE`; no native tells the roof state).
-const WITNESS_RADIUS_M: f32 = 18.0;
-const WITNESS_RADIUS_CONVERTIBLE_M: f32 = 26.0;
+const WITNESS_RADIUS_M: f32 = 26.0;
+const WITNESS_RADIUS_CONVERTIBLE_M: f32 = 32.0;
+/// Close bystander distance (m): counts as a witness with LOS even if facing away.
+const CLOSE_WITNESS_M: f32 = 10.0;
 
 /// Crash-like deceleration (m/s lost between two frames).
 const SHOCK_SPEED_DROP_MPS: f32 = 6.0;
@@ -1722,7 +1761,7 @@ impl InteractionController {
             damage: DamageWatch::default(),
             since_impact: f32::INFINITY,
             traffic_baseline: false,
-            last_scan_log: (0, false),
+            last_scan_log: (SeclusionStatus::OnMainRoad, 0, false),
             price_factor: 1.0,
         }
     }
@@ -1866,8 +1905,8 @@ impl InteractionController {
         // `rear_seats_occupied`, and `intruder` checks (zero heap allocation).
         let seat_count = if looked_into { max_pass.clamp(0, 6) as usize } else { 0 };
         let mut seat_peds = [Entity::NONE; 6];
-        for seat in 0..seat_count {
-            seat_peds[seat] = rt.get_ped_in_vehicle_seat(veh, seat as i32);
+        for (seat, slot) in seat_peds.iter_mut().enumerate().take(seat_count) {
+            *slot = rt.get_ped_in_vehicle_seat(veh, seat as i32);
         }
         let her_seat0 = if her_veh == veh && seat_count > 0 {
             seat_peds[0]
@@ -2211,9 +2250,14 @@ impl InteractionController {
     ) -> SpotScan {
         let base = rt.base();
         let on_road = rt.is_point_on_road(player_pos, veh);
-        let dist_to_road_node = rt
-            .get_closest_vehicle_node(player_pos)
-            .map_or(999.0, |(n, _)| player_pos.dist_2d(n));
+        let closest_node = rt.get_closest_vehicle_node(player_pos);
+        let dist_to_road_node = closest_node.map_or(999.0, |(n, _)| player_pos.dist_2d(n));
+        let road_density = closest_node.and_then(|(n, _)| rt.road_traffic(n));
+        let exposed_kind = crate::spots::exposed_reason(player_pos);
+        let exposed = exposed_kind.is_some();
+        let restricted = in_restricted_zone(player_pos.x, player_pos.y, cfg);
+        let road_rejected = is_road_rejected(on_road, dist_to_road_node, road_density, cfg);
+        let check_witnesses = cfg.debug_log || (!restricted && !exposed && !road_rejected);
 
         let veh_pos = rt.get_entity_coords(veh);
         if cfg.los_checks {
@@ -2230,6 +2274,9 @@ impl InteractionController {
         let all_peds = scan_nearby_peds_with_models(base, player_pos, witness_r.max(police_ped_r));
         let witness_r2 = witness_r * witness_r;
         let police_ped_r2 = police_ped_r * police_ped_r;
+        const MIN_PLAYER_D2: f32 = 2.8 * 2.8;
+        const MIN_NPC_D2: f32 = 2.5 * 2.5;
+        const CLOSE_WITNESS_D2: f32 = CLOSE_WITNESS_M * CLOSE_WITNESS_M;
         let standing = |pos: Vec3| {
             rt.get_ground_z(Vec3::new(pos.x, pos.y, pos.z + 1.0))
                 .is_none_or(|gz| !is_lying_ped(pos.z, gz))
@@ -2239,13 +2286,19 @@ impl InteractionController {
         let mut police_checked = 0usize;
         let mut police_ped_addr: Option<usize> = None;
         for &(p, model_key) in &all_peds {
+            let need_more_witnesses =
+                check_witnesses && (cfg.debug_log || witnesses <= cfg.seclusion_max_witnesses);
+            if !need_more_witnesses && police_ped_addr.is_some() {
+                break;
+            }
             let d2 = p.pos.dist_sq(player_pos);
-            if civ_checked < 16 && d2 <= witness_r2 && !is_hostile_animal_model(model_key) {
+            if need_more_witnesses && civ_checked < 32 && d2 <= witness_r2 && !is_hostile_animal_model(model_key) {
                 civ_checked += 1;
-                if p.pos.dist(player_pos) > 2.8
-                    && p.pos.dist(npc_pos) > 2.5
+                // Cheap distance + FOV tests first so `GET_GROUND_Z_AND_NORMAL` and LOS rays only run on peds who could notice.
+                if d2 > MIN_PLAYER_D2
+                    && p.pos.dist_sq(npc_pos) > MIN_NPC_D2
+                    && (d2 <= CLOSE_WITNESS_D2 || is_facing_ped(p.pos, p.forward, veh_pos))
                     && standing(p.pos)
-                    && is_facing_ped(p.pos, p.forward, veh_pos)
                     && sees(p.pos, 0.6, 0.8)
                 {
                     witnesses += 1;
@@ -2254,7 +2307,7 @@ impl InteractionController {
             if police_ped_addr.is_none() && police_checked < 16 && d2 <= police_ped_r2 && is_police_ped(model_key) {
                 police_checked += 1;
                 // Exclude dead / knocked-out officers on the ground just like civilian witnesses.
-                if standing(p.pos) && is_facing_ped(p.pos, p.forward, veh_pos) && sees(p.pos, 0.6, 0.8) {
+                if is_facing_ped(p.pos, p.forward, veh_pos) && standing(p.pos) && sees(p.pos, 0.6, 0.8) {
                     police_ped_addr = Some(p.addr);
                 }
             }
@@ -2280,7 +2333,10 @@ impl InteractionController {
                 }
             }
             if d2 <= traffic_r2 {
-                if emg_checked < 4 && is_emergency_vehicle_model(model_key) {
+                if (cfg.debug_log || (check_witnesses && witnesses <= cfg.seclusion_max_witnesses))
+                    && emg_checked < 4
+                    && is_emergency_vehicle_model(model_key)
+                {
                     emg_checked += 1;
                     if sees(v.pos, 1.2, 3.0) {
                         witnesses += 1;
@@ -2299,18 +2355,24 @@ impl InteractionController {
         let scan = SpotScan {
             on_road,
             dist_to_road_node,
+            road_density,
+            exposed,
             witnesses,
             police_nearby: police_car || police_on_foot,
             police_ped_addr,
             moving_traffic,
-            restricted: in_restricted_zone(player_pos.x, player_pos.y, cfg),
+            restricted,
         };
-        if cfg.debug_log && (scan.witnesses, scan.police_nearby) != self.last_scan_log {
-            self.last_scan_log = (scan.witnesses, scan.police_nearby);
-            crate::log_line(format_args!(
-                "spot scan: peds={} seen={} police_cars={} police_car_seen={police_car} police_on_foot_seen={police_on_foot} radius={witness_r:.0}",
-                civ_checked, scan.witnesses, police_cars_checked
-            ));
+        if cfg.debug_log {
+            let status = evaluate_seclusion(&scan, cfg);
+            let key = (status, scan.witnesses, scan.police_nearby);
+            if key != self.last_scan_log {
+                self.last_scan_log = key;
+                crate::log_line(format_args!(
+                    "spot scan: status={status:?} on_road={on_road} dist_node={dist_to_road_node:.1}m density={road_density:?} exposed={exposed_kind:?} peds={civ_checked} seen={} traffic={moving_traffic} police_car={police_car} police_foot={police_on_foot} r={witness_r:.0}",
+                    scan.witnesses
+                ));
+            }
         }
         scan
     }
@@ -2348,6 +2410,7 @@ impl InteractionController {
         self.last_body_norm = None;
         self.animal_scan_timer = 0.0;
         self.cached_animal = false;
+        self.last_scan_log = (SeclusionStatus::OnMainRoad, 0, false);
         self.machine.reset();
     }
 }

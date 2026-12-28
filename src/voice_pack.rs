@@ -110,10 +110,6 @@ struct BankLock {
     bank: Option<usize>,
 }
 
-/// Rotation cursor owners of the two protagonist banks (NPC banks use their index).
-const JASON_CURSOR: usize = usize::MAX - 1;
-const LUCIA_CURSOR: usize = usize::MAX;
-
 pub struct VoicePack {
     /// NPC banks (sorted by folder name) with their pool.
     banks: Vec<(VoicePool, VoiceBank)>,
@@ -128,10 +124,6 @@ pub struct VoicePack {
     empty_pool_logged: [bool; 2],
     /// `debug_log`: one line per bank assignment and per clip.
     debug_log: bool,
-    /// Spoken game lines of Jason (`player_jason\`, Track B).
-    jason_bank: Option<VoiceBank>,
-    /// Spoken game lines of Lucia (`player_lucia\`, Track B).
-    lucia_bank: Option<VoiceBank>,
     /// Rotation per `(bank, context or @moment)`: every `.wav` of a context, and every context of a
     /// moment, plays before any repeats, without interference between banks.
     cursors: HashMap<(usize, String), usize>,
@@ -139,8 +131,6 @@ pub struct VoicePack {
     live: Option<Arc<LiveMix>>,
     /// Her last line, for her lips.
     pub spoken: Option<Spoken>,
-    /// The protagonist's line, when it came after hers, for his lips.
-    his: Option<Spoken>,
 }
 
 impl Default for VoicePack {
@@ -155,12 +145,9 @@ impl Default for VoicePack {
                 .map_or(0, |d| d.as_nanos() as u64),
             empty_pool_logged: [false; 2],
             debug_log: false,
-            jason_bank: None,
-            lucia_bank: None,
             cursors: HashMap::new(),
             live: None,
             spoken: None,
-            his: None,
         }
     }
 }
@@ -227,10 +214,8 @@ fn read_wav_duration_secs_with_len(path: &Path, known_len: u64) -> f32 {
 }
 
 /// Folder names that must never enter the NPC prostitute (`s_f_y_hooker_*`) bank pool.
-fn is_reserved_player_dir(name_lower: &str, jason_name: &str, lucia_name: &str) -> bool {
-    name_lower == jason_name
-        || name_lower == lucia_name
-        || name_lower.starts_with("player_")
+fn is_reserved_player_dir(name_lower: &str) -> bool {
+    name_lower.starts_with("player_")
         || name_lower.starts_with("jason")
         || name_lower.starts_with("lucia")
 }
@@ -290,52 +275,14 @@ fn load_single_bank(bank_dir: &Path) -> Option<VoiceBank> {
     (!lines.is_empty()).then_some(VoiceBank { folder, lines })
 }
 
-fn resolve_player_dir(base_dir: &Path, configured: &str) -> Option<PathBuf> {
-    let trimmed = configured.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let p = PathBuf::from(trimmed);
-    Some(if p.is_absolute() { p } else { base_dir.join(p) })
-}
-
 impl VoicePack {
-    /// Scans `dir` once (at startup or config reload) into NPC hooker banks (`s_f_y_hooker_*`,
-    /// when `load_npc_banks == true`) plus optional Track B game protagonist banks
-    /// (`player_jason_dir` / `player_lucia_dir`), caching every WAV's duration & stem so
-    /// playback on the script thread performs zero file I/O.
-    pub fn load_with_players(
-        dir: &Path,
-        load_npc_banks: bool,
-        player_jason_dir: &str,
-        player_lucia_dir: &str,
-    ) -> Self {
+    /// Scans `dir` once (at startup or config reload) into NPC hooker banks (`s_f_y_hooker_*`),
+    /// caching every WAV's duration & stem so playback on the script thread performs zero file I/O.
+    /// Player audio files (`player_*`, `jason*`, `lucia*`) are never loaded: Jason and Lucia speak
+    /// natively via `PLAY_PED_AMBIENT_SPEECH_NATIVE`.
+    pub fn load(dir: &Path) -> Self {
         let mut pack = Self::default();
-        let jason_path = resolve_player_dir(dir, player_jason_dir);
-        let lucia_path = resolve_player_dir(dir, player_lucia_dir);
-        let jason_name = jason_path
-            .as_deref()
-            .and_then(|p| p.file_name())
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        let lucia_name = lucia_path
-            .as_deref()
-            .and_then(|p| p.file_name())
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-
-        if let Some(jp) = jason_path.as_deref() {
-            pack.jason_bank = load_single_bank(jp);
-        }
-        if let Some(lp) = lucia_path.as_deref() {
-            pack.lucia_bank = load_single_bank(lp);
-        }
-
-        if load_npc_banks
-            && let Ok(entries) = std::fs::read_dir(dir)
-        {
+        if let Ok(entries) = std::fs::read_dir(dir) {
             let mut bank_dirs: Vec<PathBuf> = entries
                 .flatten()
                 .map(|e| e.path())
@@ -348,7 +295,7 @@ impl VoicePack {
                     .and_then(|s| s.to_str())
                     .unwrap_or("")
                     .to_ascii_lowercase();
-                if is_reserved_player_dir(&folder_lc, &jason_name, &lucia_name) {
+                if is_reserved_player_dir(&folder_lc) {
                     continue;
                 }
                 let Some(pool) = hooker_bank_pool(&folder_lc) else {
@@ -366,12 +313,6 @@ impl VoicePack {
             }
         }
         pack
-    }
-
-    pub fn player_line_count(&self, is_lucia: bool) -> usize {
-        let bank = if is_lucia { &self.lucia_bank } else { &self.jason_bank };
-        bank.as_ref()
-            .map_or(0, |b| b.lines.values().map(Vec::len).sum())
     }
 
     pub fn bank_count(&self) -> usize {
@@ -479,10 +420,7 @@ impl VoicePack {
         let cursors = old
             .cursors
             .iter()
-            .filter_map(|((i, ctx), &c)| {
-                let i = if *i >= JASON_CURSOR { Some(*i) } else { moved(*i) };
-                Some(((i?, ctx.clone()), c))
-            })
+            .filter_map(|((i, ctx), &c)| Some(((moved(*i)?, ctx.clone()), c)))
             .collect();
         self.assigned = assigned;
         self.bags = bags;
@@ -510,6 +448,8 @@ impl VoicePack {
 
     /// Next line of `moment` in `ped`'s locked bank: the contexts she has take turns, then the
     /// files of the chosen context. `None` (silence) when her bank has none of them.
+    /// For `InService` with multiple fallback contexts (e.g. `["sex_generic_fem", "sex_generic"]`),
+    /// all takes are rotated as one flat pool so a small `_fem` set never repeats every other line.
     pub fn pick_npc_line(
         &mut self,
         ped: Entity,
@@ -519,6 +459,26 @@ impl VoicePack {
     ) -> Option<(String, WavEntry)> {
         let idx = self.locked_bank(ped)?;
         let prev_stem = self.spoken.as_ref().filter(|s| s.ped == ped).map(|s| s.stem);
+        if moment == "InService" && contexts.len() > 1 {
+            let total: usize = {
+                let bank = &self.banks.get(idx)?.1;
+                contexts.iter().filter_map(|&c| bank.lines.get(c)).map(Vec::len).sum()
+            };
+            if total == 0 {
+                return None;
+            }
+            let flat_key = format!("@InService:{}", contexts[0]);
+            let mut take_idx = self.next_index(idx, &flat_key, total, variant);
+            let bank = &self.banks.get(idx)?.1;
+            for &c in contexts {
+                let Some(all) = bank.lines.get(c) else { continue };
+                if take_idx < all.len() {
+                    return Some((c.to_string(), all[take_idx].clone()));
+                }
+                take_idx -= all.len();
+            }
+            return None;
+        }
         // Collect only indices/references to candidate takes (clone only the single winning `WavEntry`).
         let mut present: Vec<(&str, usize, Option<u32>)> = Vec::new();
         {
@@ -604,10 +564,10 @@ impl VoicePack {
     }
 
     fn last_spoken(&self) -> Option<&Spoken> {
-        self.his.as_ref().or(self.spoken.as_ref())
+        self.spoken.as_ref()
     }
 
-    /// The last line, once its sound has started: the worker first fades out the one before it.
+    /// Her last line, once its sound has started: the worker first fades out the one before it.
     pub fn heard(&self) -> Option<&Spoken> {
         self.last_spoken().filter(|_| self.live.as_ref().is_some_and(|l| l.has_started()))
     }
@@ -631,7 +591,6 @@ impl VoicePack {
             // Her face is left alone during a service.
             let bank = if moment == "InService" { 0 } else { joaat(&self.banks[bank].1.folder) };
             self.spoken = Some(Spoken { ped, n, bank, stem: joaat(&entry.stem) });
-            self.his = None;
         }
         if self.debug_log
             && let Some(l) = self.assigned.get(&(ped.a, ped.b))
@@ -640,72 +599,6 @@ impl VoicePack {
                 "voice play ped=({:#x}, {:#x}) model_key={:#x} pool={:?} bank_folder={} moment={moment} context={ctx} wav_file={}.wav",
                 ped.a, ped.b, l.model_key, l.pool, l.folder, entry.stem
             ));
-        }
-        Some((ctx, dur))
-    }
-
-    /// Next allowed line of `moment` for the protagonist (contexts take turns, then their files),
-    /// after the `[voices]` whitelist / blacklist.
-    pub fn pick_player_line(
-        &mut self,
-        is_lucia: bool,
-        moment: &str,
-        contexts: &[&str],
-        whitelist: &[String],
-        blacklist: &[String],
-        variant: usize,
-    ) -> Option<(String, WavEntry)> {
-        let mut allowed: Vec<(&str, usize)> = Vec::new();
-        {
-            let bank = if is_lucia { &self.lucia_bank } else { &self.jason_bank }.as_ref()?;
-            for &ctx in contexts {
-                let Some(files) = bank.lines.get(ctx) else { continue };
-                let count = files
-                    .iter()
-                    .filter(|e| matches_voice_filter(ctx, Some(&e.stem), whitelist, blacklist))
-                    .count();
-                if count > 0 {
-                    allowed.push((ctx, count));
-                }
-            }
-        }
-        if allowed.is_empty() {
-            return None;
-        }
-        let owner = if is_lucia { LUCIA_CURSOR } else { JASON_CURSOR };
-        let (ctx, count) = allowed[self.next_index(owner, &format!("@{moment}"), allowed.len(), variant)];
-        let file = self.next_index(owner, ctx, count, variant);
-        let bank = if is_lucia { &self.lucia_bank } else { &self.jason_bank }.as_ref()?;
-        let entry = bank
-            .lines
-            .get(ctx)?
-            .iter()
-            .filter(|e| matches_voice_filter(ctx, Some(&e.stem), whitelist, blacklist))
-            .nth(file)?
-            .clone();
-        Some((ctx.to_string(), entry))
-    }
-
-    /// Queues the protagonist's next line of `moment`, returning its context and duration (s).
-    #[allow(clippy::too_many_arguments)]
-    pub fn play_player(
-        &mut self,
-        (ped, is_lucia): (Entity, bool),
-        moment: &str,
-        contexts: &[&str],
-        whitelist: &[String],
-        blacklist: &[String],
-        variant: usize,
-        mix: Mix,
-    ) -> Option<(String, f32)> {
-        if !mix.is_audible() {
-            return None;
-        }
-        let (ctx, entry) = self.pick_player_line(is_lucia, moment, contexts, whitelist, blacklist, variant)?;
-        let dur = self.queue_entry(&entry, mix)?;
-        if let Some(bank) = if is_lucia { &self.lucia_bank } else { &self.jason_bank } {
-            let n = self.last_spoken().map_or(0, |s| s.n) + 1;
-            self.his = Some(Spoken { ped, n, bank: joaat(&bank.folder), stem: joaat(&entry.stem) });
         }
         Some((ctx, dur))
     }

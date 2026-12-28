@@ -140,7 +140,11 @@ static SELF_MODULE: AtomicUsize = AtomicUsize::new(0);
 static DLL_NOTIFICATION_COOKIE: AtomicUsize = AtomicUsize::new(0);
 
 /// Computes Jenkins one-at-a-time (JOAAT) lowercase 32-bit hash used across RAGE.
-pub const fn joaat(s: &str) -> u32 {
+/// Pre-finalized lowercase Jenkins one-at-a-time hash (`sub_144FC21F0`), without the final
+/// avalanche mix (`h += h << 3; h ^= h >> 11; h += h << 15`). Required by
+/// `PLAY_PED_AMBIENT_SPEECH_NATIVE` and `DOES_CONTEXT_EXIST_FOR_THIS_PED`, which run the final
+/// mix internally (`sub_1412B7BD0`, `sub_142A9D2E0`).
+pub const fn joaat_partial(s: &str) -> u32 {
     let bytes = s.as_bytes();
     let mut h: u32 = 0;
     let mut i = 0;
@@ -150,6 +154,11 @@ pub const fn joaat(s: &str) -> u32 {
         h ^= h >> 6;
         i += 1;
     }
+    h
+}
+
+pub const fn joaat(s: &str) -> u32 {
+    let mut h = joaat_partial(s);
     h = h.wrapping_add(h << 3);
     h ^= h >> 11;
     h.wrapping_add(h << 15)
@@ -2118,34 +2127,41 @@ impl NativeRuntime {
         self.call_u32(native_id::GET_CURRENT_LANGUAGE, &[])
     }
 
-    /// Verified `PLAY_PED_AMBIENT_SPEECH_NATIVE` (`+0x4BF3050`, decoded via `sub_142AAA9E0`
-    /// and runtime-traced script calls: `PARAMS = 0xA7D9_38A5`).
-    /// Returns `true` when the ped's English voice bank accepted and started the speech context.
-    pub fn play_ped_ambient_speech(&self, ped: Entity, context_name: &str) -> bool {
+    /// Verified voice hashes for the two protagonists (`joaat("jason")` / `joaat("lucia")`),
+    /// both confirmed loaded (`valid: true` in `sub_1412B7C80` / `sub_1453E9EA0`).
+    pub const PLAYER_VOICE_JASON: u32 = 0x257E_5BAC;
+    pub const PLAYER_VOICE_LUCIA: u32 = 0x2FE5_AF54;
+
+    /// Verified `PLAY_PED_AMBIENT_SPEECH_NATIVE` (`+0x4BF3050`, decoded via `sub_142AAA9E0`).
+    /// Uses `joaat_partial(context_name)` (the engine applies the final JOAAT avalanche itself),
+    /// explicit `voice_hash` (or `0` for the ped's default voice), optional 1-based `variation`
+    /// (`req[3]` low, read at `sub_142AAA9E0 +0x96`), `PARAMS = 0xF85D_D899` so
+    /// `IS_AMBIENT_SPEECH_PLAYING` reports `true` (confirmed in game on 16/16 contexts for Jason
+    /// and Lucia), and `req[7] hi = 2` (`native.zscript f_1bb42` default).
+    pub fn play_ped_ambient_speech_var_as(
+        &self,
+        ped: Entity,
+        voice_hash: u32,
+        context_name: &str,
+        variation: Option<u32>,
+    ) -> bool {
         if !ped.is_valid() || !self.has_native(native_id::PLAY_PED_AMBIENT_SPEECH_NATIVE) {
             return false;
         }
-        const SPEECH_PARAMS_1021: u32 = 0xA7D9_38A5;
-        let ctx_hash = joaat(context_name);
+        const SPEECH_PARAMS_AMBIENT: u32 = 0xF85D_D899;
+        let ctx_hash = joaat_partial(context_name);
+        let var_cell = variation.unwrap_or(0xFFFF_FFFF);
         let mut req = [0u64; 12];
-        req[2] = u64::from(ctx_hash);
-        req[3] = 0xFFFF_FFFFu64 | (u64::from(SPEECH_PARAMS_1021) << 32);
+        req[2] = u64::from(ctx_hash) | (u64::from(voice_hash) << 32);
+        req[3] = u64::from(var_cell) | (u64::from(SPEECH_PARAMS_AMBIENT) << 32);
         req[4] = 4u64 << 32;
         req[5] = 2u64;
+        req[7] = 2u64 << 32;
         req[8] = 0x0001_0101_0000_0002u64;
         self.call_bool(
             native_id::PLAY_PED_AMBIENT_SPEECH_NATIVE,
             &[ped.a, ped.b, req.as_mut_ptr() as u64],
         )
-    }
-
-    /// Tries a priority list of verified English speech contexts and returns the first accepted one.
-    pub fn play_ped_ambient_speech_which<'a>(
-        &self,
-        ped: Entity,
-        contexts: &[&'a str],
-    ) -> Option<&'a str> {
-        contexts.iter().copied().find(|ctx| self.play_ped_ambient_speech(ped, ctx))
     }
 
     /// Verified `AUDIO::IS_AMBIENT_SPEECH_PLAYING` (`+0x4BF5270`, 2 cells).

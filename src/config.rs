@@ -19,15 +19,12 @@ pub enum PoliceMode {
     Realistic,
 }
 
-/// Source of the spoken lines of Jason & Lucia (strictly game recordings only).
+/// Source of the spoken lines of Jason & Lucia (strictly native game speech).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlayerVoiceSource {
-    /// Native game `PLAY_PED_AMBIENT_SPEECH_NATIVE` on `player_ped`. In game it refuses most contexts
-    /// and the accepted ones are not heard (`IS_AMBIENT_SPEECH_PLAYING` stays false).
+    /// Default: native game `PLAY_PED_AMBIENT_SPEECH_NATIVE` on `player_ped` with `joaat_partial`,
+    /// explicit voice hash (`jason` / `lucia`), and ambient params `0xF85D_D899` (native lip sync included).
     Native,
-    /// Default: spoken game lines extracted to PCM16 WAV (`player_jason` / `player_lucia`),
-    /// played via the `voice_pack.rs` worker.
-    Pack,
     /// Disabled: the protagonist never speaks.
     Off,
 }
@@ -176,7 +173,7 @@ pub struct Config {
 
     // External GTA-style voice pack (`play\mods\<voice_pack_dir>\<bank>\<context>_NN.wav`)
     pub external_voice_pack: bool,
-    /// Her lips follow her lines, and the player's theirs (`lips.bin` in the voice folder).
+    /// Her lips follow her lines (`lips.bin` in the voice folder).
     pub lip_sync: bool,
     pub voice_pack_dir: String,
     pub voice_volume: f32,
@@ -186,15 +183,11 @@ pub struct Config {
     pub acoustics: bool,
     /// Play NPC moans during `InService` (from `s_f_y_hooker_*` banks).
     pub npc_moans_enabled: bool,
-    /// Source of the spoken lines of Jason & Lucia (`native` | `pack` | `off`).
+    /// Source of the spoken lines of Jason & Lucia (`native` | `off`).
     pub player_voice_source: PlayerVoiceSource,
-    /// Track B folder for extracted game Jason lines (relative to `[voices] dir` or absolute).
-    pub player_jason_dir: String,
-    /// Track B folder for extracted game Lucia lines (relative to `[voices] dir` or absolute).
-    pub player_lucia_dir: String,
-    /// Optional whitelist of allowed protagonist context names or file stems (empty = allow all curated).
+    /// Optional whitelist of allowed protagonist context names (empty = allow all curated).
     pub player_voice_whitelist: Vec<String>,
-    /// Optional blacklist of excluded protagonist context names or file stems (no recompile needed).
+    /// Optional blacklist of excluded protagonist context names (no recompile needed).
     pub player_voice_blacklist: Vec<String>,
 
     // Custom user zones parsed from `[zone.<name>]` sections
@@ -223,8 +216,8 @@ impl Default for Config {
             spawn_distance_max: 110.0,
             despawn_distance: 150.0,
             hail_distance: 10.5,
-            seclusion_min_road_dist: 14.0,
-            seclusion_max_witnesses: 1,
+            seclusion_min_road_dist: 18.0,
+            seclusion_max_witnesses: 0,
 
             hail_key_vk: b'E',
             horn_key_vk: b'N',
@@ -255,7 +248,7 @@ impl Default for Config {
             refusal_cooldown_secs: 20.0,
 
             traffic_scan_radius: 30.0,
-            max_nearby_moving_vehicles: 2,
+            max_nearby_moving_vehicles: 1,
             police_ped_models: Vec::new(),
             shocking_event_types: DEFAULT_SHOCKING_EVENT_TYPES.to_vec(),
             shocking_event_radius: 25.0,
@@ -297,9 +290,7 @@ impl Default for Config {
             muffle_when_exterior: true,
             acoustics: true,
             npc_moans_enabled: true,
-            player_voice_source: PlayerVoiceSource::Pack,
-            player_jason_dir: "player_jason".to_string(),
-            player_lucia_dir: "player_lucia".to_string(),
+            player_voice_source: PlayerVoiceSource::Native,
             player_voice_whitelist: Vec::new(),
             player_voice_blacklist: Vec::new(),
 
@@ -952,17 +943,13 @@ pub fn parse_ini(input: &str) -> Config {
                 }
             }
             ("voices", "player_voice_source") => match val.trim().to_ascii_lowercase().as_str() {
-                "native" | "gtavi" | "game" => cfg.player_voice_source = PlayerVoiceSource::Native,
-                "pack" | "wav" | "extracted" => cfg.player_voice_source = PlayerVoiceSource::Pack,
+                "native" | "gtavi" | "game" | "pack" | "wav" | "extracted" => {
+                    cfg.player_voice_source = PlayerVoiceSource::Native;
+                }
                 "off" | "none" | "disabled" | "0" => cfg.player_voice_source = PlayerVoiceSource::Off,
                 _ => {}
             },
-            ("voices", "player_jason_dir") => {
-                cfg.player_jason_dir = val.trim().to_string();
-            }
-            ("voices", "player_lucia_dir") => {
-                cfg.player_lucia_dir = val.trim().to_string();
-            }
+            ("voices", "player_jason_dir" | "player_lucia_dir") => {}
             ("voices", "player_voice_whitelist") => {
                 cfg.player_voice_whitelist = parse_token_list(val);
             }
@@ -1071,10 +1058,10 @@ window_shot = true
 
 [seclusion]
 find_spot_timeout_secs = 120.0
-seclusion_min_road_dist = 14.0
-seclusion_max_witnesses = 1
+seclusion_min_road_dist = 18.0
+seclusion_max_witnesses = 0
 traffic_scan_radius = 30.0
-max_nearby_moving_vehicles = 2
+max_nearby_moving_vehicles = 1
 
 [session]
 max_services_per_session = 3
@@ -1120,12 +1107,10 @@ lip_sync = true
 npc_moans_enabled = true
 muffle_when_exterior = true
 acoustics = true
-player_voice_source = pack
+player_voice_source = native
 player_voice_whitelist =
 player_voice_blacklist =
 dir = street_services\voices
-player_jason_dir = player_jason
-player_lucia_dir = player_lucia
 
 [controls]
 hail_key = E
