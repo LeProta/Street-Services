@@ -17,9 +17,9 @@ The mod doesn't need any other mod. Everything on screen goes through the game's
 ### Encounters
 - 20 districts in three tiers (street/motel, nightlife/downtown, VIP), open from `21:00` to `05:00`. Rain thins the street out and a thunderstorm empties it. A few districts currently have no usable spot.
 - In VIP districts, women only get into a sports or luxury car.
-- Spawns use the game's scenario points (`GET_SCENARIO_POINTS_IN_AREA`), on sidewalks only, far ahead of the car (`55–110 m` by default, with speed lead and off-screen preference to avoid pop-in). The mod checks the ground, the road, the view, nearby objects, parking spaces, shops and parked cars before using one.
-- On a dry night the first woman in a district always shows up if there is a good spot in range. The next ones are random, based on the district and `frequency_scale` (`0` turns spawns off).
-- Up to 3 women wait in an area, each with her own idle pose. In a few places two of them may stand together.
+- Spawns use the game's scenario points (`GET_SCENARIO_POINTS_IN_AREA`) and, while you drive, the sidewalks of the road ahead. She is always on a sidewalk, far ahead of the car (`55–110 m` by default, with speed lead and off-screen preference to avoid pop-in). The mod checks the ground, the road, the view, nearby objects, parking spaces, shops and parked cars before using one.
+- On a dry night the first woman in a district always shows up if there is a good spot in range. The next ones are random, based on the district and `frequency_scale` (`0` turns spawns off), up to `max_street_npcs` at once (5 by default, 1 to 8). They start to appear just before you enter a district.
+- Each woman has her own idle pose. In a few places two of them may stand together.
 - Call her with the horn or the hail key, or just stop beside her. A menu lists the three services with their prices, one button each. Cancelling ends the encounter.
 - She walks to the window (with an exterior camera shot), opens the door and gets in. Then come the drive to a quiet place, the menu, the service, a short talk, and she leaves. She runs if something goes wrong.
 - The service menu only opens after staying stopped briefly (`1.2 s`) in a genuinely discreet spot: away from traffic lights, crosswalks, open businesses, busy roads and curbs, witnesses, and passing traffic.
@@ -74,7 +74,7 @@ Optional voice, lip-sync, and animation packs (`street_services\`) are not store
 2. Extract `street_services.dll` and the `street_services\` folder to your `mods\` folder (`play\mods\` in the paths below).
 3. Start the game. The mod creates `street_services.ini` and `street_services_anims.ini` with the default settings.
 
-To update, overwrite both. Your settings and reputation are kept. If you update from `v0.0.6` or earlier, old player voice folders are no longer needed and are ignored; any legacy `player_voice_source` value maps to `native`.
+To update from `v0.0.7`, overwriting `street_services.dll` is enough. From an older version, overwrite both. Your settings and reputation are kept. If you update from `v0.0.6` or earlier, old player voice folders are no longer needed and are ignored; any legacy `player_voice_source` value maps to `native`.
 
 Add it as a normal mod, not as a script hook. If your loader keeps mods somewhere else, copy the DLL there: settings, reputation and `street_services\` always sit next to the DLL. The log goes to `logs\` above a `mods\` folder, otherwise next to the DLL.
 
@@ -140,7 +140,7 @@ When you update the mod, the next launch adds new options and new defaults to `s
 |---|---|
 | `[general]` | `enabled`, `debug_log`, `jason_only`, `language` |
 | `[schedule]` | Opening hours (`start_hour = 21`, `end_hour = 5`), `allow_daytime_spawns`, `rain_spawn_scale`, `storm_blocks_spawn` |
-| `[spawning]` | Spawn rate and distances, `prefer_offscreen_spawn`, `lean_poses` (experimental, not in the generated file) |
+| `[spawning]` | Spawn rate and distances, `max_street_npcs` (women at once), `prefer_offscreen_spawn`, `lean_poses` (experimental, not in the generated file) |
 | `[encounter]` | Hail distance, delay after a refusal, doors, rear passengers, maximum tilt, `window_shot` (exterior shot at the window) |
 | `[seclusion]` | What counts as a quiet place: search time, distance to the road (`seclusion_min_road_dist = 18.0`), witnesses (`seclusion_max_witnesses = 0`), moving traffic (`max_nearby_moving_vehicles = 1`) |
 | `[session]` | `max_services_per_session`, `service_duration_scale` (length of the middle part of a service, 0.5 to 3.0, applied from the next service), patience in the menu, talk afterwards |
@@ -185,7 +185,7 @@ Main modules in `src/`:
 
 | Module | Purpose |
 |---|---|
-| `bootstrap.rs` | DLL loading, chainable `mainCRTStartup` detour, native scanner, prompt text, entity pools |
+| `bootstrap.rs` | DLL loading, chainable `__scrt_common_main_seh` detour, native scanner, prompt text, entity pools |
 | `config.rs`, `ini_update.rs` | INI parser, live reload, custom zones, settings updates |
 | `zones.rs` | Leonida districts, base prices, hours and weather |
 | `npc_spawn.rs`, `spots.rs` | Asynchronous spawning and choice of spots |
@@ -197,7 +197,7 @@ Main modules in `src/`:
 
 ## Compatibility
 
-- Other native mods: the `mainCRTStartup` trampoline saves and restores the bytes it finds, so another mod's detour can be chained.
+- Other native mods: `mainCRTStartup` is left untouched for the loaders that check it. The trampoline is on `__scrt_common_main_seh`, and saves and restores the bytes it finds, so another mod's detour can be chained.
 - `vicerpf_mods.dll`: not needed. If it is installed, its detour is chained.
 
 ## Known limitations

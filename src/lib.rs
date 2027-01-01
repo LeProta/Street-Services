@@ -3,7 +3,7 @@
 //! Standalone native DLL (`street_services.dll`) for the game.
 //!
 //! Architecture modules:
-//! - `bootstrap`           : Finds the game (scan, DLL notification) + chained one-shot `mainCRTStartup` trampoline,
+//! - `bootstrap`           : Finds the game (scan, DLL notification) + chained one-shot `__scrt_common_main_seh` trampoline,
 //!   `VirtualQuery` guards, detour engine, `.pdata`/`.text` native scanner,
 //!   script-thread tick hook (`PLAYER_PED_ID`), prompt literal bridge, pool scanner.
 //! - `config`              : Hot-reloadable `play\mods\street_services.ini`.
@@ -80,7 +80,8 @@ use crate::vehicle_interaction::{
 };
 use crate::voice_pack::VoicePack;
 use crate::walk::{Order, WALK_MPS, Walk};
-use crate::zones::{ZoneDef, resolve_zone, street_closed};
+use crate::config::MAX_STREET_NPCS;
+use crate::zones::{ZoneDef, street_closed, zone_or_next};
 
 /// Verified `player_lucia` model keys (`name64` variants and `joaat` form).
 /// The original game's `mini@prostitutes@sexnorm_veh` `_male` driver clips are anatomically rigged for Jason.
@@ -275,8 +276,6 @@ fn resolve_player_head_bone_idx(rt: &NativeRuntime, player_ped: Entity) -> i32 {
     let idx = rt.get_entity_bone_index_by_name(player_ped, "SKEL_Head");
     if idx > 0 { idx } else { head_bone_id() }
 }
-/// Maximum simultaneous street NPCs standing/waiting in distinct poses along the block.
-const MAX_STREET_NPCS: usize = 3;
 
 /// No street spawn above this player speed (m/s, ~80 km/h).
 const MAX_SPAWN_PLAYER_SPEED_MPS: f32 = 22.0;
@@ -414,7 +413,7 @@ struct ModState {
     mods_dir: PathBuf,
     hot_cfg: HotConfig,
     spawner: NpcSpawner,
-    /// Ambient street NPCs waiting on sidewalks in varied poses (up to `MAX_STREET_NPCS`).
+    /// Ambient street NPCs waiting on sidewalks in varied poses (up to `max_street_npcs`).
     street_npcs: Vec<ActiveStreetNpc>,
     /// Given back to the game, but her voice stays the mod's.
     released: Vec<Released>,
@@ -1756,7 +1755,7 @@ impl ModState {
         }
         self.spawner.give_back(rt, &homes_buf[..homes_len]);
 
-        // 3. When below MAX_STREET_NPCS (and not mid-service), populate sidewalks in the current zone.
+        // 3. When below `max_street_npcs` (and not mid-service), populate sidewalks in the current zone or the one he comes to.
         let total_managed = self.street_npcs.len() + usize::from(self.engaged_npc.is_some());
         let spawn_ok = {
             let (veh_tier, speed) = if in_veh {
@@ -1768,13 +1767,13 @@ impl ModState {
         };
         // Whatever he does meanwhile.
         self.spawner.wait(dt);
-        if total_managed < MAX_STREET_NPCS
+        if total_managed < cfg.max_street_npcs
             && spawn_ok
             && matches!(
                 self.interaction.machine.phase,
                 EncounterPhase::Idle | EncounterPhase::WaitingForHail
             )
-            && let Some(zone) = resolve_zone(player_pos.x, player_pos.y, &cfg)
+            && let Some(zone) = zone_or_next(player_pos.x, player_pos.y, &cfg)
         {
             let mut env: Option<(u8, f32, u32)> = None;
             let mut read_env = || *env.get_or_insert_with(|| (rt.get_clock_hours(), rt.get_rain_level(), rt.get_prev_weather_hash()));
@@ -1808,7 +1807,7 @@ impl ModState {
                     heading_rad,
                     if in_veh { pveh } else { Entity::NONE },
                     &existing_positions,
-                    MAX_STREET_NPCS - total_managed,
+                    cfg.max_street_npcs - total_managed,
                     first,
                     &used_scenarios[..used_len],
                     hour,
@@ -3457,8 +3456,8 @@ fn claim_process(key: &str) -> bool {
     true
 }
 
-/// Entry invoked by `bootstrap.rs`'s one-shot `mainCRTStartup` trampoline right before
-/// The game's executable executes its first instruction.
+/// Entry invoked by `bootstrap.rs`'s one-shot `__scrt_common_main_seh` trampoline, after
+/// `mainCRTStartup` and before the C runtime and the game start.
 pub(crate) fn street_services_init(base: usize) {
     INIT_ONCE.call_once(|| {
         if !claim_process("STREET_SERVICES_OWNER_PID") {

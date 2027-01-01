@@ -171,6 +171,24 @@ pub fn resolve_zone(x: f32, y: f32, cfg: &Config) -> Option<ZoneDef> {
         })
 }
 
+/// From this far outside a district, its women already come: one waits when he gets there.
+const APPROACH_M: f32 = 110.0;
+
+/// The district he is in, else the closest one within `APPROACH_M`.
+pub fn zone_or_next(x: f32, y: f32, cfg: &Config) -> Option<ZoneDef> {
+    if let Some(zone) = resolve_zone(x, y, cfg) {
+        return Some(zone);
+    }
+    let to_edge = |cx: f32, cy: f32, r: f32| (x - cx).hypot(y - cy) - r;
+    let custom = cfg.custom_zones.iter().map(|z| (z.center_x, z.center_y, z.radius));
+    let (_, cx, cy) = custom
+        .chain(BUILTIN_ZONES.iter().map(|z| (z.x, z.y, z.radius)))
+        .map(|(cx, cy, r)| (to_edge(cx, cy, r), cx, cy))
+        .filter(|(d, ..)| *d <= APPROACH_M)
+        .min_by(|a, b| a.0.total_cmp(&b.0))?;
+    resolve_zone(cx, cy, cfg)
+}
+
 /// Checks whether the in-game clock hour (`0..=23`) falls inside `[start_hour, end_hour)`.
 /// Supports wraparound across midnight (e.g. `21..5` matches 21, 22, 23, 0, 1, 2, 3, 4).
 pub fn is_hour_in_window(hour: u8, start_hour: u8, end_hour: u8) -> bool {

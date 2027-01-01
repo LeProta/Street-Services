@@ -67,6 +67,8 @@ pub struct Config {
     pub price_multiplier: f32,
 
     // Spawning & interaction
+    /// How many wait in the street at once, the one he talks to included.
+    pub max_street_npcs: usize,
     pub spawn_interval_secs: f32,
     pub spawn_chance_scale: f32,
     pub spawn_distance_min: f32,
@@ -210,7 +212,8 @@ impl Default for Config {
 
             price_multiplier: 1.0,
 
-            spawn_interval_secs: 18.0,
+            max_street_npcs: 5,
+            spawn_interval_secs: 10.0,
             spawn_chance_scale: 1.0,
             spawn_distance_min: 55.0,
             spawn_distance_max: 110.0,
@@ -635,6 +638,11 @@ pub fn parse_ini(input: &str) -> Config {
                     cfg.price_multiplier = f.clamp(0.1, 10.0);
                 }
             }
+            ("spawning", "max_street_npcs") => {
+                if let Ok(n) = val.parse::<usize>() {
+                    cfg.max_street_npcs = n.clamp(1, MAX_STREET_NPCS);
+                }
+            }
             ("spawning", "interval_secs") => {
                 if let Ok(f) = val.parse::<f32>()
                     && f.is_finite()
@@ -1027,6 +1035,9 @@ pub fn parse_ini(input: &str) -> Config {
 /// Default `[voices] dir`, in the mods folder.
 pub const VOICES_DIR: &str = "street_services\\voices";
 
+/// Highest `[spawning] max_street_npcs`.
+pub const MAX_STREET_NPCS: usize = 8;
+
 pub const DEFAULT_INI_TEMPLATE: &str = r#"[general]
 enabled = true
 debug_log = false
@@ -1041,8 +1052,9 @@ rain_spawn_scale = 0.35
 storm_blocks_spawn = true
 
 [spawning]
+max_street_npcs = 5
 frequency_scale = 1.0
-interval_secs = 18.0
+interval_secs = 10.0
 distance_min = 55.0
 distance_max = 110.0
 despawn_distance = 150.0

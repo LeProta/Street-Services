@@ -12,8 +12,9 @@
 //! - Finds the game whether it is mapped before this DLL (scan) or after it (Windows' own DLL notification),
 //!   whatever loader maps it and with whatever call.
 //! - Zero blocking I/O in `DllMain`.
-//! - Chains cleanly on `mainCRTStartup` (`+0x056A_1EC8`) when another mod has already armed its `FF 25`
-//!   one-shot trampoline.
+//! - Never writes to `mainCRTStartup` (`+0x056A_1EC8`): other loaders refuse the game unless its 14 bytes are
+//!   the original ones. The one-shot trampoline is on `__scrt_common_main_seh` (`+0x056A_1D54`), where
+//!   `mainCRTStartup` jumps, and chains with a detour that is already there.
 //! - Detours ONLY `PLAYER_PED_ID` (`+0x0450_4480`, verified 7-byte prologue) for once-per-frame
 //!   script-thread execution.
 
@@ -70,6 +71,24 @@ const TITLE_POST_ENTRY_BYTES: [u8; 16] = [
     0x5C, 0x24, 0x20, 0x55, 0x48, 0x8B, 0xEC, 0x48,
 ];
 
+/// Verified `__scrt_common_main_seh` RVA: only `mainCRTStartup` leads there, with its last jump.
+const TITLE_MAIN_RVA: usize = 0x056A_1D54;
+/// Nothing relative to RIP, and no branch of the game lands inside. The 14th byte is in the middle of
+/// `mov ecx, 1`, which ends at `TITLE_MAIN_DISPLACED`: these bytes are put back before they run.
+const TITLE_MAIN_BYTES: [u8; 14] = [
+    0x48, 0x89, 0x5C, 0x24, 0x08, // mov [rsp+8], rbx
+    0x57, // push rdi
+    0x48, 0x83, 0xEC, 0x30, // sub rsp, 0x30
+    0xB9, 0x01, 0x00, 0x00, // mov ecx, 1
+];
+/// Verified 16 bytes immediately following `TITLE_MAIN_RVA + 14`.
+const TITLE_POST_MAIN_BYTES: [u8; 16] = [
+    0x00, 0xE8, 0x28, 0xB9, 0xF3, 0xFF, 0x84, 0xC0,
+    0x0F, 0x84, 0x30, 0x01, 0x00, 0x00, 0x40, 0x32,
+];
+/// Length of the whole instructions under the 14-byte jump.
+const TITLE_MAIN_DISPLACED: usize = 15;
+
 /// Verified `PLAYER_PED_ID` native handler RVA & 7-byte prologue (`push rsi; push rdi; push rbx; sub rsp, 0x30`).
 pub const RVA_PLAYER_PED_ID_NATIVE: usize = 0x0450_4480;
 const PLAYER_PED_ID_PROLOGUE: [u8; 7] = [0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x30];
@@ -125,13 +144,12 @@ pub const MIN_USER_ADDR: usize = 0x1_0000;
 pub const MAX_USER_ADDR: usize = 0x0000_7FFF_FFFF_0000;
 
 // ============================================================================
-// Self-bootstrap state (chained mainCRTStartup trampoline)
+// Self-bootstrap state (chained __scrt_common_main_seh trampoline)
 // ============================================================================
 
 static TITLE_BASE: AtomicUsize = AtomicUsize::new(0);
-/// Exact 14 bytes observed at `TITLE_ENTRY_RVA` before installing our one-shot trampoline
-/// (supports unpatched `TITLE_ENTRY_BYTES`, sibling `FF 25` trampolines,
-/// and MinHook `E9 rel32` stubs like `vicerpf_mods.dll`).
+/// Exact 14 bytes observed at `TITLE_MAIN_RVA` before installing our one-shot trampoline
+/// (supports unpatched `TITLE_MAIN_BYTES`, sibling `FF 25` trampolines and MinHook `E9 rel32` stubs).
 static SAVED_ENTRY_LO: AtomicU64 = AtomicU64::new(0);
 static SAVED_ENTRY_HI: AtomicU64 = AtomicU64::new(0);
 static ENTRY_INSTALLED: AtomicBool = AtomicBool::new(false);
@@ -317,7 +335,7 @@ pub fn is_callable_fn(addr: usize, prologue: &[u8]) -> bool {
 }
 
 // ============================================================================
-// Finding the game + chained mainCRTStartup trampoline
+// Finding the game + chained __scrt_common_main_seh trampoline
 // ============================================================================
 
 pub fn utf16_filename_eq_ascii_ignore_case(path: &[u16], expected_lower_ascii: &[u8]) -> bool {
@@ -364,15 +382,16 @@ fn load_saved_entry() -> [u8; 14] {
     out
 }
 
-/// Validates the first 14 bytes of a verified `mainCRTStartup` entry point:
-/// accepts unpatched bytes, a sibling `FF 25 <disp32>` indirect jump,
+/// Validates the first 14 bytes of `mainCRTStartup` or `__scrt_common_main_seh`:
+/// accepts the `original` bytes, a sibling `FF 25 <disp32>` indirect jump,
 /// or a MinHook `E9 <rel32>` detour (e.g. `vicerpf_mods.dll` via `LdrRegisterDllNotification`).
 fn classify_entry_stub(
     entry_addr: usize,
     head: &[u8; 14],
+    original: &[u8; 14],
     self_trampoline: usize,
 ) -> Option<[u8; 14]> {
-    if head == &TITLE_ENTRY_BYTES {
+    if head == original {
         return Some(*head);
     }
     if head[0] == 0xFF && head[1] == 0x25 {
@@ -394,6 +413,15 @@ fn classify_entry_stub(
     None
 }
 
+/// The 14 bytes at `addr`, if they are `original` or another mod's jump, with the `post` bytes behind them.
+fn title_code_head(addr: usize, original: &[u8; 14], post: &[u8; 16]) -> Option<[u8; 14]> {
+    if !is_committed_exec(addr, 30) || !check_prologue(addr + 14, post) {
+        return None;
+    }
+    classify_entry_stub(addr, &read_mem(addr)?, original, title_entry_trampoline as *const () as usize)
+}
+
+/// Recognises the game and returns the 14 bytes found at `__scrt_common_main_seh`.
 unsafe fn detect_title_image(base: usize) -> Option<[u8; 14]> {
     if base < MIN_USER_ADDR || (base & 0xFFF) != 0 {
         return None;
@@ -415,21 +443,13 @@ unsafe fn detect_title_image(base: usize) -> Option<[u8; 14]> {
     {
         return None;
     }
-    let entry_addr = base + TITLE_ENTRY_RVA;
-    if !is_committed_exec(entry_addr, 30) {
-        return None;
-    }
-    let post = unsafe { std::slice::from_raw_parts((entry_addr + 14) as *const u8, 16) };
-    if post != TITLE_POST_ENTRY_BYTES {
-        return None;
-    }
-    let head_slice = unsafe { std::slice::from_raw_parts(entry_addr as *const u8, 14) };
-    let head: [u8; 14] = head_slice.try_into().ok()?;
-    classify_entry_stub(entry_addr, &head, title_entry_trampoline as *const () as usize)
+    // Another mod may have armed `mainCRTStartup` already: it is only recognised, never written to.
+    title_code_head(base + TITLE_ENTRY_RVA, &TITLE_ENTRY_BYTES, &TITLE_POST_ENTRY_BYTES)?;
+    title_code_head(base + TITLE_MAIN_RVA, &TITLE_MAIN_BYTES, &TITLE_POST_MAIN_BYTES)
 }
 
 unsafe fn arm_one_shot_entry_hook(base: usize, saved_entry: [u8; 14]) -> bool {
-    let target = (base + TITLE_ENTRY_RVA) as *mut u8;
+    let target = (base + TITLE_MAIN_RVA) as *mut u8;
     let mut old = 0u32;
     if unsafe { VirtualProtect(target.cast(), 14, PAGE_EXECUTE_READWRITE, &mut old) } == 0 {
         return false;
@@ -503,7 +523,7 @@ fn unregister_title_watch() {
     }
 }
 
-/// Arms the entry trampoline once. `false`: the entry could not be written.
+/// Arms the one-shot trampoline once. `false`: the game's code could not be written.
 unsafe fn arm_title(base: usize, saved_entry: [u8; 14]) -> bool {
     if ENTRY_INSTALLED
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -519,24 +539,39 @@ unsafe fn arm_title(base: usize, saved_entry: [u8; 14]) -> bool {
     armed
 }
 
-/// Where the `saved` bytes of the entry lead, for want of putting them back: a first call, then the way on.
-fn behind_entry(entry: usize, saved: &[u8; 14]) -> Option<(Option<usize>, usize)> {
+/// Where the jump in the `saved` bytes of `entry` leads. `None`: no jump, they are the game's own.
+fn behind_entry(entry: usize, saved: &[u8; 14]) -> Option<usize> {
     let to = |at: usize, rel: &[u8]| Some((entry + at + 4).wrapping_add_signed(i32::from_le_bytes(rel.try_into().ok()?) as isize));
     match saved {
-        [0xFF, 0x25, 0, 0, 0, 0, dest @ ..] => Some((None, u64::from_le_bytes(*dest) as usize)),
-        [0xFF, 0x25, rel @ ..] => Some((None, read_mem(to(2, &rel[..4])?)?)),
-        [0xE9, rel @ ..] => Some((None, to(1, &rel[..4])?)),
-        // `mainCRTStartup`: `call __security_init_cookie`, then `jmp __scrt_common_main_seh`.
-        _ => Some((Some(to(5, &saved[5..9])?), to(14, &TITLE_POST_ENTRY_BYTES[..4])?)),
+        [0xFF, 0x25, 0, 0, 0, 0, dest @ ..] => Some(u64::from_le_bytes(*dest) as usize),
+        [0xFF, 0x25, rel @ ..] => read_mem(to(2, &rel[..4])?),
+        [0xE9, rel @ ..] => to(1, &rel[..4]),
+        _ => None,
     }
+}
+
+/// `__scrt_common_main_seh` for want of putting its bytes back: the instructions under our jump, then the rest.
+#[unsafe(naked)]
+unsafe extern "system" fn title_main_relay(param: *mut c_void) -> u32 {
+    std::arch::naked_asm!(
+        "mov [rsp + 8], rbx",
+        "push rdi",
+        "sub rsp, 0x30",
+        "mov ecx, 1",
+        "mov rax, [rip + {base}]",
+        "add rax, {rest}",
+        "jmp rax",
+        base = sym TITLE_BASE,
+        rest = const TITLE_MAIN_RVA + TITLE_MAIN_DISPLACED,
+    )
 }
 
 unsafe extern "system" fn title_entry_trampoline(param: *mut c_void) -> u32 {
     let base = TITLE_BASE.load(Ordering::Acquire);
-    let entry_addr = base + TITLE_ENTRY_RVA;
+    let main_addr = base + TITLE_MAIN_RVA;
     let saved_entry = load_saved_entry();
 
-    let target = entry_addr as *mut u8;
+    let target = main_addr as *mut u8;
     let mut old = 0u32;
     let restored = unsafe { VirtualProtect(target.cast(), 14, PAGE_EXECUTE_READWRITE, &mut old) } != 0;
     if restored {
@@ -553,18 +588,15 @@ unsafe extern "system" fn title_entry_trampoline(param: *mut c_void) -> u32 {
         crate::street_services_init(base);
     }
 
-    // Resume directly at `entry_addr`, which now holds the exact original 14 bytes
-    // (unpatched `mainCRTStartup`, another mod's `FF 25`, or `vicerpf_mods.dll` MinHook `E9`).
+    // Resume directly at `main_addr`, which now holds the exact 14 bytes found there
+    // (unpatched `__scrt_common_main_seh`, or another mod's `FF 25` or `E9`).
     type Entry = unsafe extern "system" fn(*mut c_void) -> u32;
-    let mut next = entry_addr;
-    // Our own jump is still there: going back to it would never end.
-    if !restored && let Some((first, on)) = behind_entry(entry_addr, &saved_entry) {
-        if let Some(first) = first {
-            let first: unsafe extern "system" fn() = unsafe { std::mem::transmute(first) };
-            unsafe { first() };
-        }
-        next = on;
-    }
+    let next = if restored {
+        main_addr
+    } else {
+        // Our own jump is still there: going back to it would never end.
+        behind_entry(main_addr, &saved_entry).unwrap_or(title_main_relay as *const () as usize)
+    };
     let next_fn: Entry = unsafe { std::mem::transmute(next) };
     unsafe { next_fn(param) }
 }
@@ -598,7 +630,7 @@ pub unsafe extern "system" fn DllMain(
     1
 }
 
-/// The game's image if it is in memory, with its entry bytes.
+/// The game's image if it is in memory, with the bytes at `__scrt_common_main_seh`.
 fn find_title() -> Option<(usize, [u8; 14])> {
     let mut at = MIN_USER_ADDR;
     while at < MAX_USER_ADDR {

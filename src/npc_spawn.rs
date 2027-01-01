@@ -12,6 +12,9 @@
 //! Zero blocking fibers: a pending async create task is pinned once and polled every frame
 //! until its status byte at `+0x12` reaches `5` (done), then unpinned and extracted.
 
+use std::cell::Cell;
+use std::collections::HashSet;
+use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -488,7 +491,9 @@ pub const WOMEN_APART_M: f32 = 22.0;
 /// Where two women sometimes wait together: the only zones with places for two, by the tour of 24/12/2026.
 const ZONES_FOR_TWO: [&str; 4] = ["Stockyard", "Jack of Hearts", "NINE1NINE & The Vault", "Tamarro Bar"];
 /// One appearance in this many is of two women, when the places around allow it.
-const FOR_TWO_IN: u64 = 4;
+const FOR_TWO_IN: u64 = 2;
+/// Odds of a draw in a district of weight 1, by a dry night.
+const DRAW_ODDS: f32 = 0.75;
 
 /// The woman a second one joins: her place, an already-validated partner spot, model, and district.
 #[derive(Clone)]
@@ -502,6 +507,8 @@ struct Mate {
 /// A search for a place. It goes on over several frames: the rays of all the places in one would be felt.
 struct Hunt {
     mate: Option<Mate>,
+    /// The road ahead of him, empty when he does not drive.
+    way: Vec<Vec3>,
     /// Not looked at yet, the most promising first.
     left: std::vec::IntoIter<Spot>,
     good: Vec<Spot>,
@@ -815,9 +822,47 @@ pub fn launch_seed() -> u64 {
     (nanos ^ 0x9E37_79B9_7F4A_7C15).max(1)
 }
 
-/// Delay after a search without a good place; shorter on the move while the district has nobody: he passes the places by.
+/// Delay after a search without a good place; shorter on the move: he passes the places by.
 const NO_SPOT_SECS: f32 = 3.0;
-const NO_FIRST_SPOT_SECS: f32 = 1.5;
+const NO_SPOT_MOVING_SECS: f32 = 1.5;
+
+/// From this far, a woman who appears in the view is too small to be noticed (assumed, not measured).
+const POP_UNSEEN_M: f32 = 90.0;
+/// The road ahead is followed by steps of this length, from one road node to the next.
+const WAY_STEP_M: f32 = 15.0;
+/// She is on his way this close to it: both pavements of a wide street.
+const WAY_SIDE_M: f32 = 20.0;
+
+/// The road he drives on, up to `far` metres ahead; a crossing is passed straight on. `node`: the closest road node and its heading.
+fn way_ahead(from: Vec3, heading_rad: f32, far: f32, node: impl Fn(Vec3) -> Option<(Vec3, f32)>) -> Vec<Vec3> {
+    let (mut way, mut at, mut dir) = (vec![from], from, heading_rad);
+    for _ in 0..(far / WAY_STEP_M).ceil() as usize {
+        let to = Vec3::new(at.x - dir.sin() * WAY_STEP_M, at.y + dir.cos() * WAY_STEP_M, at.z);
+        let Some((n, h)) = node(to).filter(|(n, _)| n.dist_2d(to) <= WAY_STEP_M && (n.z - at.z).abs() <= MAX_SPAWN_DELTA_Z_M) else { break };
+        // A node has the heading of one of the two directions.
+        let turn = normalize_node_heading(h).map(|h| (h - dir + FRAC_PI_2).rem_euclid(PI) - FRAC_PI_2);
+        let gone = (at.x - n.x) * dir.sin() + (n.y - at.y) * dir.cos();
+        match turn {
+            Some(t) if t.abs() <= FRAC_PI_4 && gone >= WAY_STEP_M / 3.0 => (at, dir) = (n, dir + t),
+            _ => at = to,
+        }
+        way.push(at);
+    }
+    way
+}
+
+fn on_the_way(way: &[Vec3], p: Vec3) -> bool {
+    way.windows(2).any(|w| {
+        let (dx, dy) = (w[1].x - w[0].x, w[1].y - w[0].y);
+        let t = (((p.x - w[0].x) * dx + (p.y - w[0].y) * dy) / (dx * dx + dy * dy).max(1e-3)).clamp(0.0, 1.0);
+        p.dist_2d(Vec3::new(w[0].x + dx * t, w[0].y + dy * t, p.z)) <= WAY_SIDE_M
+    })
+}
+
+/// A place, to 10 cm.
+fn place_key(p: Vec3) -> [i32; 3] {
+    [p.x, p.y, p.z].map(|v| (v * 10.0).round() as i32)
+}
 
 pub struct NpcSpawner {
     tls: TlsScriptLocator,
@@ -843,6 +888,8 @@ pub struct NpcSpawner {
     /// She waits for a second one.
     mate: Option<Mate>,
     hunt: Option<Hunt>,
+    /// Places found at a street corner: the roads do not move, and a search only looks at so many places.
+    corners: HashSet<[i32; 3]>,
 }
 
 impl NpcSpawner {
@@ -863,6 +910,7 @@ impl NpcSpawner {
             taken: Vec::new(),
             mate: None,
             hunt: None,
+            corners: HashSet::new(),
         }
     }
 
@@ -1185,7 +1233,7 @@ impl NpcSpawner {
 
             // Probabilistic spawn roll scaled by zone weight, weather, and config frequency.
             let roll = self.next_rand_unit();
-            let chance = (0.55 * factor).min(0.95);
+            let chance = (DRAW_ODDS * factor).min(0.95);
             if mate.is_none() && !first && roll > chance {
                 if cfg.debug_log {
                     log_line(format_args!("spawn not drawn in {}: chance={chance:.2}", zone.name));
@@ -1217,6 +1265,7 @@ impl NpcSpawner {
                     let worst = begun.elapsed();
                     self.hunt = Some(Hunt {
                         mate,
+                        way: Vec::new(),
                         left: Vec::new().into_iter(),
                         good: vec![partner],
                         no: Vec::new(),
@@ -1235,7 +1284,14 @@ impl NpcSpawner {
             if !player_veh.is_valid() {
                 people.push(player_pos);
             }
-            let (mut found, why) = spots::around(rt, search_center, search_r, |p| {
+            let inside = zone.contains(player_pos.x, player_pos.y);
+            let way = if mate.is_none() && speed > AHEAD_ONLY_MPS {
+                way_ahead(player_pos, player_heading_rad, farthest, |p| rt.get_closest_vehicle_node(p))
+            } else {
+                Vec::new()
+            };
+            let kerbs = spots::along_the_kerbs(&way, in_reach, |p| rt.is_point_on_road(p, player_veh), |p| rt.get_ground_z(p));
+            let (mut found, why) = spots::around(rt, search_center, search_r, &kerbs, |p| {
                 // A place taken by a passer-by is only passed over this time.
                 if let Some(m) = mate.as_ref()
                     && (!spots::TOGETHER_M.contains(&m.spot.pos.dist_2d(p)) || (m.spot.pos.z - p.z).abs() > 1.5)
@@ -1246,31 +1302,58 @@ impl NpcSpawner {
                     return None;
                 }
                 let (node, heading) = spots::stop_on_a_car_park(p).or_else(|| rt.get_closest_vehicle_node(p))?;
-                sidewalk_band_gate(p, node, player_pos.z).ok().map(|_| (node, heading))
+                sidewalk_band_gate(p, node, player_pos.z).ok()?;
+                // Not there yet: only the places of the district he comes to.
+                (inside || resolve_zone(p.x, p.y, cfg).is_some_and(|z| z.name == zone.name)).then_some((node, heading))
             });
-            // Within the ini's distances first.
-            found.sort_by_key(|s| s.pos.dist_2d(player_pos) > cfg.spawn_distance_max);
+            found.retain(|s| !self.corners.contains(&place_key(s.pos)));
+            // Half of the women at most wait in streets he does not take: the others are for his way.
+            if way.len() > 1 && room <= cfg.max_street_npcs / 2 {
+                found.retain(|s| on_the_way(&way, s.pos));
+            }
+            // On his way first, then within the ini's distances.
+            found.sort_by_key(|s| (!on_the_way(&way, s.pos), s.pos.dist_2d(player_pos) > cfg.spawn_distance_max));
             let worst = begun.elapsed();
-            self.hunt = Some(Hunt { mate, left: found.into_iter(), good: Vec::new(), no: Vec::new(), why, last: Instant::now(), worst });
+            self.hunt = Some(Hunt { mate, way, left: found.into_iter(), good: Vec::new(), no: Vec::new(), why, last: Instant::now(), worst });
             return false;
         };
-        if !hunt.look(|s| spots::on_the_edge(rt, s), |s| spots::check(rt, s)) {
+        let corner = Cell::new(None);
+        let over = hunt.look(
+            |s| spots::on_the_edge(rt, s),
+            |s| {
+                let seen = spots::check(rt, s);
+                if s.id != 0 && seen == Err(spots::SpotReject::Crossing) {
+                    corner.set(Some(place_key(s.pos)));
+                }
+                seen
+            },
+        );
+        self.corners.extend(corner.take());
+        if !over {
             hunt.worst = hunt.worst.max(begun.elapsed());
             hunt.last = Instant::now();
             self.hunt = Some(hunt);
             return false;
         }
-        let Hunt { mut good, no, why, worst, .. } = hunt;
+        let Hunt { mut good, no, why, worst, way, .. } = hunt;
         let why = format!("{why}, {} us at most in a frame", worst.max(begun.elapsed()).as_micros());
         // He went on meanwhile.
         good.retain(|s| in_reach(s.pos));
-        let is_visible = |p: Vec3| rt.is_sphere_visible(Vec3::new(p.x, p.y, p.z + 1.0), 1.0) == Some(true);
-        good.sort_by(|a, b| spots::by_choice(a, b, |s| s.pos.dist_2d(player_pos) > cfg.spawn_distance_max));
-        let hidden = |s: &&Spot| !cfg.prefer_offscreen_spawn || !is_visible(s.pos);
+        // In the view counts as seen whatever stands between: only up close, or the street before him would never do.
+        let seen_at = |p: Vec3| {
+            (cfg.prefer_offscreen_spawn && p.dist_2d(player_pos) < POP_UNSEEN_M)
+                .then(|| rt.is_sphere_visible(Vec3::new(p.x, p.y, p.z + 1.0), 1.0))
+                .flatten()
+        };
+        let off_way = |s: &Spot| !on_the_way(&way, s.pos);
+        good.sort_by(|a, b| {
+            off_way(a).cmp(&off_way(b)).then_with(|| spots::by_choice(a, b, |s| s.pos.dist_2d(player_pos) > cfg.spawn_distance_max))
+        });
+        let hidden = |s: &&Spot| seen_at(s.pos) != Some(true);
         let for_two = if mate.is_none() && may_be_two(zone, room, self.next_rand()) && !good.is_empty() {
             // The ini's distances come first for them too.
             let far = |s: &Spot| s.pos.dist_2d(player_pos) > cfg.spawn_distance_max;
-            let band: Vec<Spot> = good.iter().filter(hidden).filter(|s| far(s) == far(&good[0])).copied().collect();
+            let band: Vec<Spot> = good.iter().filter(hidden).filter(|s| (off_way(s), far(s)) == (off_way(&good[0]), far(&good[0]))).copied().collect();
             place_pair_for_two(&band)
         } else {
             None
@@ -1282,7 +1365,7 @@ impl NpcSpawner {
             if cfg.debug_log {
                 log_line(format_args!("spawn deferred: no good spot ({why}), by the road: {no:?}"));
             }
-            self.cooldown_secs = if first && speed > AHEAD_ONLY_MPS { NO_FIRST_SPOT_SECS } else { NO_SPOT_SECS };
+            self.cooldown_secs = if speed > AHEAD_ONLY_MPS { NO_SPOT_MOVING_SECS } else { NO_SPOT_SECS };
             return false;
         };
         let (mut spawn_pos, node_pos, node_heading_raw) = (spot.pos, spot.node, spot.node_heading);
@@ -1309,11 +1392,7 @@ impl NpcSpawner {
             )
             .is_empty();
         let gunfire_nearby = rt.is_gunfire_near(spawn_pos, 45.0);
-        let visible = if cfg.prefer_offscreen_spawn {
-            rt.is_sphere_visible(Vec3::new(spawn_pos.x, spawn_pos.y, spawn_pos.z + 1.0), 1.0)
-        } else {
-            None
-        };
+        let visible = seen_at(spawn_pos);
         if let Err(cd) = spawn_site_gate(
             police_nearby,
             gunfire_nearby,
@@ -1340,8 +1419,10 @@ impl NpcSpawner {
             let node_heading = normalize_node_heading(node_heading_raw);
             let node_side = node_heading.and_then(|nh| node_traffic_from_left(road_heading, nh));
             log_line(format_args!(
-                "spawn site: mark={:.0} ({why}) spawn_pos=({:.1}, {:.1}, {:.1}) node_pos=({:.1}, {:.1}, {:.1}) dist_road={dist_road:.2} road_heading={:.1}deg heading={:.1}deg node_heading_raw={node_heading_raw:.3} node_traffic_from_left={node_side:?} on_road_veh={}",
+                "spawn site: mark={:.0} on_way={} kerb={} ({why}) spawn_pos=({:.1}, {:.1}, {:.1}) node_pos=({:.1}, {:.1}, {:.1}) dist_road={dist_road:.2} road_heading={:.1}deg heading={:.1}deg node_heading_raw={node_heading_raw:.3} node_traffic_from_left={node_side:?} on_road_veh={}",
                 spot.mark,
+                !off_way(&spot),
+                spot.id == 0,
                 spawn_pos.x,
                 spawn_pos.y,
                 spawn_pos.z,

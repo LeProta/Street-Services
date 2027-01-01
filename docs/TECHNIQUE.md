@@ -8,7 +8,7 @@ These are the working notes behind `street_services.dll`, a native street encoun
 
 | Module | What it does |
 |---|---|
-| `src/bootstrap.rs` | `DllMain` with no blocking I/O (skips the launcher), finds the game by a scan or a DLL notification, chainable one-shot trampoline on `mainCRTStartup` (`+0x056A_1EC8`), x64 detour engine that checks memory with `VirtualQuery` and verifies prologues, native scanner over `.pdata`/`.text` (6,820 handlers), script thread chosen through a `PLAYER_PED_ID` detour (`+0x0450_4480`), UTF-8 text for native prompts (`+0x029E_8D30` / `+0x056C_66E0`), read-only scan of the entity pools |
+| `src/bootstrap.rs` | `DllMain` with no blocking I/O (skips the launcher), finds the game by a scan or a DLL notification, chainable one-shot trampoline on `__scrt_common_main_seh` (`+0x056A_1D54`), x64 detour engine that checks memory with `VirtualQuery` and verifies prologues, native scanner over `.pdata`/`.text` (6,820 handlers), script thread chosen through a `PLAYER_PED_ID` detour (`+0x0450_4480`), UTF-8 text for native prompts (`+0x029E_8D30` / `+0x056C_66E0`), read-only scan of the entity pools |
 | `src/config.rs` | INI parser with no dependency. Reloads `play\mods\street_services.ini` when its `mtime` changes (checked every 2 s). Custom zones `[zone.<id>]` |
 | `src/zones.rs` | 23 real Leonida districts from the game's own coordinates (`LowTier`, `NightlifeMid`, `UpscaleVip`), opening hours across midnight (`21:00–05:00`), weather (`GET_RAIN_LEVEL` plus the `weather.xml` hashes) |
 | `src/npc_spawn.rs` | Non-blocking spawn with `CREATE_PED_ASYNC`, `pin`/`unpin`, `SET_ENTITY_VISIBLE`, female models per district tier, street idle scenarios. The game's TLS block is searched among those of the thread: it is the one that leads to a script program. `_tls_index` can't be used for this because the loader sets it to 0 |
@@ -41,7 +41,8 @@ Only the build with these hashes is supported. Everything below was checked on i
 
 | Symbol | RVA | Check | Used for |
 |---|---|---|---|
-| `mainCRTStartup` | `+0x056A_1EC8` | 14 entry bytes + 16 bytes after | One-shot trampoline, chains with other detours |
+| `mainCRTStartup` | `+0x056A_1EC8` | 14 entry bytes (or another mod's jump) + 16 bytes after | Recognising the game. Never written to |
+| `__scrt_common_main_seh` | `+0x056A_1D54` | 14 first bytes (or another mod's jump) + 16 bytes after | One-shot trampoline, chains with other detours |
 | `PLAYER_PED_ID` (native) | `+0x0450_4480` | `.pdata` scan + 7-byte prologue (`56 57 53 48 83 EC 30`) | One tick per frame on the chosen script thread |
 | `pin` / `unpin` | `+0x0381_A110` / `+0x0205_D410` | 17/18-byte prologues | Keeps `CREATE_PED_ASYNC` tasks alive |
 | Script thread program | `+0x003D_D2E0` | Whole function (24 bytes) before the call | Game TLS block, creation task tokens |
@@ -54,18 +55,20 @@ Only the build with these hashes is supported. Everything below was checked on i
 
 ### How the game is found
 
-Loaders differ in when they load mods, so `DllMain` covers both orders and arms the same trampoline on `mainCRTStartup`:
+Loaders differ in when they load mods, so `DllMain` covers both orders and arms the same trampoline on `__scrt_common_main_seh`, where `mainCRTStartup` jumps:
 
 - the game is already mapped when the mod loads: one scan of the address space for its header;
 - the game is mapped after the mod: `LdrRegisterDllNotification`. Windows reports every module it maps, whatever call was used, before any of its code runs.
 
-The image is recognised by its PE timestamp and the bytes at its entry point. It may be larger than the original, because some loaders add sections behind the game's.
+The image is recognised by its PE timestamp and the bytes at `mainCRTStartup` and `__scrt_common_main_seh`. It may be larger than the original, because some loaders add sections behind the game's.
 
-Both orders were checked in game up to the title screen, and on the real game image alone with two other native mods loaded before and after. A loader that copies the game into memory without Windows' own loader, after its mods, is not covered.
+Both orders were checked on the real game image, with its startup cut short, alone and with a stand-in for a loader that wants `mainCRTStartup` intact. They were checked in game only with the earlier trampoline, on `mainCRTStartup`. A loader that copies the game into memory without Windows' own loader, after its mods, is not covered.
 
 ### Other native mods
 
-`bootstrap.rs` saves the 14 bytes it finds at `mainCRTStartup` (`+0x056A_1EC8`) and restores exactly those. That chains an `FF 25` trampoline as well as a MinHook `E9 rel32` detour (`vicerpf_mods.dll`, through `LdrRegisterDllNotification`).
+`bootstrap.rs` leaves `mainCRTStartup` (`+0x056A_1EC8`) as it is: some loaders only recognise the game by its 14 original bytes. Detours placed there by others (`FF 25`, or MinHook's `E9 rel32` as in `vicerpf_mods.dll`) run first. `mainCRTStartup` then jumps to `__scrt_common_main_seh` (`+0x056A_1D54`), which starts the mod.
+
+The 14 bytes found at `__scrt_common_main_seh` are saved and restored exactly, so a detour that is already there is chained too. In the game's executable they hold nothing relative to RIP, and the only direct branch to them is the last jump of `mainCRTStartup`. If they cannot be restored, a relay runs the 15 bytes of whole instructions under the jump and goes on behind them.
 
 Loaders may replace some of the game's functions, such as its locks. Where the mod only calls a function, it accepts the original first bytes or a jump (`E9 rel32` or `FF 25`) that leads to executable memory. Any other bytes switch that feature off.
 
@@ -234,15 +237,23 @@ If the DLL is in `mods` twice under two names, only the first one loaded runs.
 
 ### Pace
 
-She takes a free point where the game makes pedestrians wait or lean, at least 22 m from another woman, best rated first (foot traffic, shops, street lights). Default distances are `distance_min = 55.0`, `distance_max = 110.0`, `despawn_distance = 150.0` with `prefer_offscreen_spawn = true`. While driving, only points ahead of the car count, and `effective_spawn_min_dist` adds a speed-proportional lead (`+2.2 s × speed`, capped below despawn range) so she appears far enough ahead to avoid pop-in; if she finishes loading on screen too close (`reveal_too_close`), the reveal is cancelled. Tested in game on 27 Dec 2026 across 5 districts at 40–60 km/h: 10 spawns at 81–122 m, 0 close pop-in. With no good point there is no spawn. The mod tries again after 3 s, or 1.5 s while driving if the district has nobody yet.
+She takes a free point where the game makes pedestrians wait or lean, at least 22 m from another woman, best rated first (foot traffic, shops, street lights). Default distances are `distance_min = 55.0`, `distance_max = 110.0`, `despawn_distance = 150.0` with `prefer_offscreen_spawn = true`. While driving, only points ahead of the car count, and `effective_spawn_min_dist` adds a speed-proportional lead (`+2.2 s × speed`, capped below despawn range) so she appears far enough ahead to avoid pop-in; if she finishes loading on screen too close (`reveal_too_close`), the reveal is cancelled. Tested in game on 27 Dec 2026 across 5 districts at 40–60 km/h: 10 spawns at 81–122 m, 0 close pop-in. With no good point there is no spawn. The mod tries again after 3 s, or 1.5 s while driving.
 
-On a dry night, as long as the district has none of the mod's women, the first one comes without a draw and without waiting for the delay between two women (`first_always_comes`). The next ones, and all of them in the rain or by day (`allow_daytime_spawns`), are drawn at 0.55 × district weight × weather × `frequency_scale`. A failed draw is retried after 0.55 × `interval_secs`, and a spawn is followed by a wait of 0.65 × `interval_secs`.
+While driving, places on the player's own road come first: the road is followed node by node (`way_ahead`), and both sidewalks within 20 m of it count. Once half of `max_street_npcs` are out, new ones only come on his way. `prefer_offscreen_spawn` only looks at the camera closer than 90 m (`POP_UNSEEN_M`, assumed). It counts anything in the frame as seen, so the street in front of the car used to come last, at any distance.
 
-The waits after a scare, police, gunfire or an encounter also apply to the first one. They keep running when he drives fast or leaves the district. `frequency_scale = 0` turns everything off. The random sequence changes at every launch (`launch_seed`). This pacing hasn't been tested in game.
+The search starts 110 m before a district (`zone_or_next`), and then only takes places inside it. A search looks closely at 12 places at most. Those found at a street corner are remembered and left out of the next searches: in the logs of 27 and 28 Dec 2026, 237 of the 255 places refused by these closer checks were corners. Nothing kept them from coming back at each search, ahead of places never looked at.
+
+On a dry night, as long as the district has none of the mod's women, the first one comes without a draw and without waiting for the delay between two women (`first_always_comes`). The next ones, and all of them in the rain or by day (`allow_daytime_spawns`), are drawn at 0.75 × district weight × weather × `frequency_scale`. A failed draw is retried after 0.55 × `interval_secs`, and a spawn is followed by a wait of 0.65 × `interval_secs`.
+
+The waits after a scare, police, gunfire or an encounter also apply to the first one. They keep running when he drives fast or leaves the district. `frequency_scale = 0` turns everything off. The random sequence changes at every launch (`launch_seed`). `interval_secs` is 10 s by default and `max_street_npcs` 5 (1 to 8). Measured in game on 1 Jan 2027, ten drives through 5 districts, one run each: 34 women appeared and the player saw 12, against 25 and 5 without the places along his road.
 
 ### Position
 
 She stands on a sidewalk, at most 7.5 m from the edge of the road, behind a curb at least 5 cm high and at most 1 m from where the asphalt starts. Her feet are never on asphalt or within 0.4 m of it, which rules out roads, bus lanes, driveways and parking spaces. Grass, dirt and gravel are out too: the game gives the ground material (`_GET_GROUND_Z_AND_MATERIAL_FOR_3D_COORD`, `0x004F7197441A49C1`). If that native is missing, only the road decides. Between equal ratings, the point closest to the road wins.
+
+### Places along his road
+
+The game's own points are rare on the road he takes: in two runs of ten drives on 1 Jan 2027, fewer than 1 in 100 of the points looked at could be used. While he drives, the mod also tries the sidewalks of the road ahead (`along_the_kerbs`): one place every 5 m on both sides, 2 m past the last lane. A road with more lanes farther out is followed to its last one, so she never stands on a central reservation. These places go through every rule below, including the list of places refused by position. The 5 m and 2 m are assumed.
 
 ### Free space and view
 
@@ -264,7 +275,7 @@ A point is skipped if anyone (pedestrian, body, player on foot) is within 1.5 m 
 
 ### Two women together
 
-At Stockyard, Jack of Hearts, NINE1NINE & The Vault and Tamarro Bar, one spawn in 4 is drawn for two women. They stand 2.5 to 8 m apart on the same sidewalk, at the same height (1.5 m), with two different models. The second goes through all the same checks, and if there is no second good point the first stays alone. A third keeps 22 m from both. A pair counts as two towards the limit of 3, which is fixed in the code. Neither stands within 1 m of the other's path to the car, nor within 0.5 m of the drivers' line of sight (assumed values).
+At Stockyard, Jack of Hearts, NINE1NINE & The Vault and Tamarro Bar, one spawn in 2 is drawn for two women. They stand 2.5 to 8 m apart on the same sidewalk, at the same height (1.5 m), with two different models. The second goes through all the same checks, and if there is no second good point the first stays alone. A third keeps 22 m from both. A pair counts as two towards the limit (`max_street_npcs`). Neither stands within 1 m of the other's path to the car, nor within 0.5 m of the drivers' line of sight (assumed values).
 
 When he honks or stops in front of two women, the one closest to a front window comes and the other keeps her pose. When the first goes back, the other won't come on her own for 15 s, only if she is called.
 

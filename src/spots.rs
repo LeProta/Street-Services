@@ -27,6 +27,10 @@ const FEET_M: f32 = 0.4;
 /// Lower than this within `KERB_M`, no kerb: a way in for cars, a crossing, a bus lane along a platform (measured: 0 to 4 cm at
 /// 20 bad places, 5 cm and more at the good ones but five).
 const KERB_CM: f32 = 5.0;
+/// Places tried along the road he takes: one every so many metres, this far from the lanes, which end this close to its middle (assumed).
+const KERB_EVERY_M: f32 = 5.0;
+const FROM_KERB_M: f32 = 2.0;
+const ROAD_HALF_M: f32 = 16.0;
 /// Steps of the ground read between her and the road.
 const STEP_M: f32 = 0.25;
 /// Knees, hips, chest, head.
@@ -338,7 +342,7 @@ fn at_a_corner(rt: &NativeRuntime, p: Vec3) -> bool {
 
 /// Which way (radians) the game turns the ped at that point.
 pub fn heading(rt: &NativeRuntime, s: &Spot) -> Option<f32> {
-    let h = rt.has_native(native_id::GET_SCENARIO_POINT_HEADING).then(|| rt.call_f32(native_id::GET_SCENARIO_POINT_HEADING, &[s.id, 0, 1]))?;
+    let h = (s.id != 0 && rt.has_native(native_id::GET_SCENARIO_POINT_HEADING)).then(|| rt.call_f32(native_id::GET_SCENARIO_POINT_HEADING, &[s.id, 0, 1]))?;
     h.is_finite().then_some(h)
 }
 
@@ -462,16 +466,43 @@ pub fn available(rt: &NativeRuntime) -> bool {
     .all(|&id| rt.has_native(id))
 }
 
-/// Points around him that suit her, best first. `keep` holds the caller's own rules (distances, pavement band): the road's
+/// Places on the pavements of the road he takes (`way`), every `KERB_EVERY_M` on both sides: none of the game's points is there, so
+/// everything else has to say yes. The pavement starts past the last lane (`road`), never on a central reservation.
+pub fn along_the_kerbs(way: &[Vec3], reach: impl Fn(Vec3) -> bool, road: impl Fn(Vec3) -> bool, ground: impl Fn(Vec3) -> Option<f32>) -> Vec<Vec3> {
+    let mut out = Vec::new();
+    for w in way.windows(2) {
+        let len = w[0].dist_2d(w[1]).max(0.1);
+        let (ux, uy) = ((w[1].x - w[0].x) / len, (w[1].y - w[0].y) / len);
+        for k in 0..(len / KERB_EVERY_M).round().max(1.0) as u8 {
+            let along = f32::from(k) * KERB_EVERY_M;
+            for side in [1.0f32, -1.0] {
+                let at = |m: f32| Vec3::new(w[0].x + ux * along + uy * side * m, w[0].y + uy * along - ux * side * m, w[0].z);
+                if !reach(at(0.0)) {
+                    continue;
+                }
+                let lane = (0..=(ROAD_HALF_M / 0.5) as u8).rev().map(|k| f32::from(k) * 0.5).find(|&m| road(at(m)));
+                // Still a road that far out: a junction, or too wide to tell.
+                let Some(lane) = lane.filter(|m| *m < ROAD_HALF_M) else { continue };
+                let p = at(lane + FROM_KERB_M);
+                if let Some(z) = ground(Vec3::new(p.x, p.y, p.z + 1.5)) {
+                    out.push(Vec3::new(p.x, p.y, z));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Points around him that suit her, best first, and the places of `kerbs` under the same rules (no point: `id` 0). `keep` holds the caller's own rules (distances, pavement band): the road's
 /// node must come out of it. What was refused, for the log.
-pub fn around(rt: &NativeRuntime, him: Vec3, r: f32, keep: impl FnMut(Vec3) -> Option<(Vec3, f32)>) -> (Vec<Spot>, String) {
+pub fn around(rt: &NativeRuntime, him: Vec3, r: f32, kerbs: &[Vec3], keep: impl FnMut(Vec3) -> Option<(Vec3, f32)>) -> (Vec<Spot>, String) {
     let t = Table::get();
-    among(rt, t, &points(rt, t, him, r + AROUND_M), him, r, keep)
+    among(rt, t, &points(rt, t, him, r + AROUND_M), him, r, kerbs, keep)
 }
 
 type Point = (u64, Vec3, u32);
 
-fn among(rt: &NativeRuntime, t: &Table, all: &[Point], him: Vec3, r: f32, mut keep: impl FnMut(Vec3) -> Option<(Vec3, f32)>) -> (Vec<Spot>, String) {
+fn among(rt: &NativeRuntime, t: &Table, all: &[Point], him: Vec3, r: f32, kerbs: &[Vec3], mut keep: impl FnMut(Vec3) -> Option<(Vec3, f32)>) -> (Vec<Spot>, String) {
     let (mut spots, mut seen, mut refused) = (Vec::new(), 0, [0usize; 4]);
     let mut wait_pts: Vec<(u64, Vec3, u32)> = Vec::new();
     let mut serve_pts: Vec<(u64, Vec3)> = Vec::new();
@@ -486,7 +517,7 @@ fn among(rt: &NativeRuntime, t: &Table, all: &[Point], him: Vec3, r: f32, mut ke
     let r2 = r * r;
     let crowd_r2 = CROWD_M * CROWD_M;
     let shop_r2 = SHOP_M * SHOP_M;
-    for &(id, pos, kind) in &wait_pts {
+    for (id, pos, kind) in wait_pts.iter().copied().chain(kerbs.iter().map(|&p| (0, p, 0))) {
         let dx = pos.x - him.x;
         let dy = pos.y - him.y;
         if dx * dx + dy * dy > r2 {
@@ -495,7 +526,7 @@ fn among(rt: &NativeRuntime, t: &Table, all: &[Point], him: Vec3, r: f32, mut ke
         seen += 1;
         // Run cheap spatial/band filter before native `GET_SCENARIO_POINT_USER`.
         let Some((node, node_heading)) = keep(pos) else { continue };
-        let used = rt.call_raw(native_id::GET_SCENARIO_POINT_USER, &[id, 0]).is_some_and(|c| c[0] != 0);
+        let used = id != 0 && rt.call_raw(native_id::GET_SCENARIO_POINT_USER, &[id, 0]).is_some_and(|c| c[0] != 0);
         if used {
             continue;
         }
